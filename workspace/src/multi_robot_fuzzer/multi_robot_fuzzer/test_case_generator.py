@@ -46,8 +46,29 @@ MISSION_NAMES = [
     "rendezvous",
 ]
 
-DELAY_MIN_MS = 100
-DELAY_MAX_MS = 500
+NETWORK_FAULT_TYPES = [
+    "delay",
+    "packet_loss",
+    "jitter",
+    "interruption",
+    "reordering",
+]
+
+NETWORK_TARGET_TOPICS = [
+    "odom",
+    "cmd_vel",
+]
+
+NETWORK_DELAY_RANGE = (0.0, 500.0)
+NETWORK_LOSS_RANGE = (0.0, 0.75)
+NETWORK_JITTER_RANGE = (0.0, 500.0)
+NETWORK_INTERRUPTION_RANGE = (0.5, 5.0)
+NETWORK_REORDERING_RANGE = (0.0, 0.5)
+
+NETWORK_START_TIME_RANGE = (0.0, 10.0)
+NETWORK_DURATION_RANGE = (2.0, 10.0)
+NETWORK_FINITE_PROBABILITY = 0.2
+
 MIN_GOAL_DISTANCE = 0.8
 MIN_ROBOT_DISTANCE = 0.5
 
@@ -489,6 +510,105 @@ class TestCaseGenerator:
 
         return test_case
 
+    def add_network_faults(
+        self,
+        test_case,
+        attack_type=None,
+        target_robot=None,
+        target_topic=None,
+        parameters=None,
+    ):
+        robots = test_case["scenario"]["robots"]
+        robot_names = [robot["name"] for robot in robots]
+
+        if attack_type is None:
+            attack_type = random.choice(NETWORK_FAULT_TYPES)
+
+        if attack_type not in NETWORK_FAULT_TYPES:
+            raise ValueError(
+                f"Unsupported network fault: {attack_type}"
+            )
+
+        if target_robot is None:
+            target_robot = random.choice(robot_names)
+
+        if target_robot not in robot_names:
+            raise ValueError(
+                f"Invalid target robot: {target_robot}"
+            )
+
+        if target_topic is None:
+            target_topic = random.choice(NETWORK_TARGET_TOPICS)
+
+        if target_topic not in NETWORK_TARGET_TOPICS:
+            raise ValueError(
+                f"Invalid target topic: {target_topic}"
+            )
+
+        params = dict(parameters or {})
+
+        # Sample attack-specific parameters.
+        if attack_type == "delay":
+            if "delay_ms" not in params:
+                params["delay_ms"] = random.uniform(
+                    *NETWORK_DELAY_RANGE
+                )
+
+        elif attack_type == "packet_loss":
+            if "loss_probability" not in params:
+                params["loss_probability"] = random.uniform(
+                    *NETWORK_LOSS_RANGE
+                )
+
+        elif attack_type == "jitter":
+            if "jitter_ms" not in params:
+                params["jitter_ms"] = random.uniform(
+                    *NETWORK_JITTER_RANGE
+                )
+
+        elif attack_type == "reordering":
+            if "reorder_probability" not in params:
+                params["reorder_probability"] = random.uniform(
+                    *NETWORK_REORDERING_RANGE
+                )
+
+        # Sample attack start time.
+        if "start_time" not in params:
+            params["start_time"] = random.uniform(
+                *NETWORK_START_TIME_RANGE
+            )
+
+        # Sample attack duration.
+        if "duration" not in params:
+            if attack_type == "interruption":
+                params["duration"] = random.uniform(
+                    *NETWORK_INTERRUPTION_RANGE
+                )
+            elif random.random() < NETWORK_FINITE_PROBABILITY:
+                params["duration"] = random.uniform(
+                    *NETWORK_DURATION_RANGE
+                )
+            else:
+                params["duration"] = None
+
+        faults = test_case.setdefault("faults", [])
+
+        # Remove previously generated network faults.
+        faults[:] = [
+            fault for fault in faults
+            if fault.get("domain") != "network"
+        ]
+
+        faults.append({
+            "domain": "network",
+            "type": attack_type,
+            "target": target_robot,
+            "topic": target_topic,
+            "parameters": params,
+        })
+
+        return test_case
+
     def generate(self, mission_name=None, world=None):
         if mission_name is None:
             mission_name = random.choice(MISSION_NAMES)
@@ -531,20 +651,6 @@ class TestCaseGenerator:
         elif mission_name == "rendezvous":
             robots, behaviors = self.generate_rendezvous(world)
 
-        faults = []
-
-        for robot in robots:
-            faults.append({
-                "domain": "network",
-                "type": "delay",
-                "target": robot["name"],
-                "parameters": {
-                    "delay_ms": random.randint(
-                        DELAY_MIN_MS, DELAY_MAX_MS
-                    ),
-                },
-            })
-
         return {
             "scenario": {
                 "world": world,
@@ -554,5 +660,5 @@ class TestCaseGenerator:
                 "name": mission_name,
                 "behaviors": behaviors,
             },
-            "faults": faults,
+            "faults": [],
         }

@@ -116,9 +116,15 @@ class AvoidanceMux(Node):
 class MissionExecutor:
     """Execute and monitor a mission specification."""
 
-    def __init__(self, mission_spec, timeout=120.0):
+    def __init__(
+        self,
+        mission_spec,
+        timeout=120.0,
+        odom_topics=None,
+    ):
         self.spec = mission_spec
         self.timeout = timeout
+        self.odom_topics = dict(odom_topics or {})
         self.nodes = {}
         self.threads = {}
         self.results = {}
@@ -221,13 +227,25 @@ class MissionExecutor:
                     "robot_name",
                     spec["robot"],
                 )
+
+                robot_name = kwargs["robot_name"]
+
+                if robot_name in self.odom_topics:
+                    kwargs["odom_topic"] = (
+                        self.odom_topics[robot_name]
+                    )
+
             elif kind == "follow":
                 kwargs.setdefault(
                     "follower_name",
                     spec["robot"],
                 )
+
+                kwargs["odom_topics"] = self.odom_topics
+
             elif kind == "maintain_formation":
                 kwargs["continuous"] = True
+                kwargs["odom_topics"] = self.odom_topics
 
             behavior = BEHAVIOR_CLASSES[kind](
                 **kwargs
@@ -388,7 +406,12 @@ class MissionExecutor:
             self.state = "ERROR"
             self.termination_reason = "mux_thread_not_stopped"
 
-    def execute(self, on_prepared=None, on_started=None):
+    def execute(
+        self,
+        on_prepared=None,
+        on_started=None,
+        on_finished=None,
+    ):
         if self.state != "PENDING":
             raise RuntimeError(
                 "MissionExecutor can only execute once"
@@ -459,7 +482,16 @@ class MissionExecutor:
             if mission_start is not None:
                 mission_duration = time.monotonic() - mission_start
 
-            self._cleanup(mux_thread)
+            try:
+                if on_finished is not None:
+                    on_finished(self)
+
+            except Exception as exc:
+                self.state = "ERROR"
+                self.termination_reason = repr(exc)
+
+            finally:
+                self._cleanup(mux_thread)
 
         return {
             "mission": self.spec["name"],

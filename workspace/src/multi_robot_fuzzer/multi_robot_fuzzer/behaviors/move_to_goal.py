@@ -18,6 +18,7 @@ class MoveToGoal(Node):
         goal_y=0.0,
         tolerance=0.1,
         timeout=60.0,
+        odom_topic=None,
     ):
         super().__init__("move_to_goal_node")
 
@@ -39,7 +40,7 @@ class MoveToGoal(Node):
 
         self.odom_sub = self.create_subscription(
             Odometry,
-            f"/{robot_name}/odom",
+            odom_topic or f"/{robot_name}/odom",
             self.odom_callback,
             10,
         )

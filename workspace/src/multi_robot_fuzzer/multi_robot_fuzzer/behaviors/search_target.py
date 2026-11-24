@@ -17,6 +17,7 @@ class SearchTarget(Node):
         target_y,
         detection_range=0.5,
         timeout=60.0,
+        odom_topic=None,
     ):
         super().__init__("search_target_node")
 
@@ -36,7 +37,7 @@ class SearchTarget(Node):
 
         self.odom_sub = self.create_subscription(
             Odometry,
-            f"/{robot_name}/odom",
+            odom_topic or f"/{robot_name}/odom",
             self.odom_callback,
             10,
         )

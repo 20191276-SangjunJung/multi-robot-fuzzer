@@ -21,7 +21,11 @@ from multi_robot_fuzzer.scenario_manager import ScenarioManager
 from multi_robot_fuzzer.mission_executor import MissionExecutor
 from multi_robot_fuzzer.fault_injector import NetworkFaultInjector
 from multi_robot_fuzzer.bug_oracle import BugOracle
-from multi_robot_fuzzer.test_case_generator import TestCaseGenerator
+from multi_robot_fuzzer.test_case_generator import (
+    TestCaseGenerator,
+    NETWORK_FAULT_TYPES,
+    NETWORK_TARGET_TOPICS,
+)
 
 
 TEST_COUNT = 3
@@ -157,11 +161,13 @@ def save_result(
         writer.writerow(row)
 
 
-def run_test(test_number, test_case, result_file):
+def run_test(test_number, test_case, result_file, seed=42):
     scenario_spec = test_case["scenario"]
     mission_spec = test_case["mission"]
     robots = scenario_spec["robots"]
     faults = test_case.get("faults", [])
+
+    network_seed = seed + test_number - 1
 
     print(
         f"\nTest Case #{test_number}: "
@@ -445,42 +451,120 @@ def run_test(test_number, test_case, result_file):
             # Allow sensor nodes to initialize.
             time.sleep(2.0)
 
+        # Collect network faults.
+        network_faults = [
+            fault
+            for fault in faults
+            if fault.get("domain") == "network"
+        ]
+
+        network_fault_by_target = {
+            (fault["target"], fault["topic"]): fault
+            for fault in network_faults
+        }
+
+        imu_targets = {
+            fault["target"]
+            for fault in imu_faults
+        }
+
+        # Configure odometry routing.
+        odom_topics = {
+            fault["target"]: f"/{fault['target']}/odom_faulty"
+            for fault in network_faults
+            if fault["topic"] == "odom"
+        }
+
         # Prepare mission executor.
         mission_executor = MissionExecutor(
             mission_spec,
             timeout=120.0,
+            odom_topics=odom_topics,
         )
 
         def prepare(execution):
             nonlocal ros_executor, ros_thread
 
-            fault_by_robot = {
-                fault["target"]: fault
-                for fault in faults
-                if (
-                    fault["domain"] == "network"
-                    and fault["type"] == "delay"
-                )
-            }
+            def create_network_injector(
+                name,
+                topic,
+                input_topic,
+                output_topic,
+                fault=None,
+            ):
+                feedback_file = None
 
-            # Create network injectors.
-            for robot in robots:
-                name = robot["name"]
-                fault = fault_by_robot.get(name)
+                if fault is not None:
+                    feedback_file = (
+                        feedback_dir
+                        / f"network_{name}_{topic}.json"
+                    )
 
-                delay_ms = (
-                    fault["parameters"]["delay_ms"]
-                    if fault
-                    else 0
-                )
+                    feedback_files[
+                        f"network:{name}:{topic}"
+                    ] = feedback_file
+
+                    print(
+                        f"[Network Attack] "
+                        f"robot={name}, "
+                        f"topic={topic}, "
+                        f"type={fault['type']}, "
+                        f"parameters={fault['parameters']}"
+                    )
 
                 injector = NetworkFaultInjector(
                     robot_name=name,
-                    delay_ms=delay_ms,
-                    input_topic=execution.input_topic(name),
+                    target_topic=topic,
+                    attack_type=(
+                        fault["type"] if fault else None
+                    ),
+                    parameters=(
+                        fault["parameters"] if fault else None
+                    ),
+                    input_topic=input_topic,
+                    output_topic=output_topic,
+                    seed=network_seed,
+                    feedback_file=feedback_file,
                 )
 
                 injectors.append(injector)
+
+            # Create command velocity injectors.
+            for robot in robots:
+                name = robot["name"]
+
+                fault = network_fault_by_target.get(
+                    (name, "cmd_vel")
+                )
+
+                create_network_injector(
+                    name=name,
+                    topic="cmd_vel",
+                    input_topic=execution.input_topic(name),
+                    output_topic=f"/{name}/cmd_vel",
+                    fault=fault,
+                )
+
+            # Create odometry injectors for targeted robots.
+            for fault in network_faults:
+                if fault["topic"] != "odom":
+                    continue
+
+                name = fault["target"]
+
+                input_topic = (
+                    f"/{name}/odometry/filtered"
+                    if name in imu_targets
+                    else f"/{name}/odom"
+                )
+
+                create_network_injector(
+                    name=name,
+                    topic="odom",
+                    input_topic=input_topic,
+                    output_topic=f"/{name}/odom_faulty",
+                    fault=fault,
+                )
 
             ros_executor = MultiThreadedExecutor(
                 num_threads=max(
@@ -501,9 +585,13 @@ def run_test(test_number, test_case, result_file):
 
         # Publish a shared mission start timestamp.
         def signal_mission_start(execution):
-            sensor_faults = imu_faults + lidar_faults
+            active_faults = (
+                imu_faults
+                + lidar_faults
+                + network_faults
+            )
 
-            if not sensor_faults:
+            if not active_faults:
                 return
 
             qos = QoSProfile(
@@ -515,7 +603,7 @@ def run_test(test_number, test_case, result_file):
             publishers = []
 
             robot_names = set(
-                fault["target"] for fault in sensor_faults
+                fault["target"] for fault in active_faults
             )
 
             for name in sorted(robot_names):
@@ -539,10 +627,16 @@ def run_test(test_number, test_case, result_file):
                 msg.data = timestamp
                 publisher.publish(msg)
 
+        # Stop network injectors at mission termination.
+        def signal_mission_end(execution):
+            for injector in injectors:
+                injector.end_mission()
+
         # Execute mission.
         execution_result = mission_executor.execute(
             on_prepared=prepare,
             on_started=signal_mission_start,
+            on_finished=signal_mission_end,
         )
 
     except Exception as exc:
@@ -563,15 +657,43 @@ def run_test(test_number, test_case, result_file):
         )
 
     finally:
+        # Ensure network injectors are stopped.
+        for injector in injectors:
+            try:
+                injector.end_mission()
+            except Exception as exc:
+                print(
+                    f"Network injector stop error: {exc}"
+                )
+
         # Stop ROS executor.
+        executor_stopped = True
+
         if ros_executor is not None:
-            ros_executor.shutdown(timeout_sec=5.0)
+            executor_stopped = ros_executor.shutdown(
+                timeout_sec=5.0
+            )
 
         if ros_thread is not None:
             ros_thread.join(timeout=5.0)
 
-        for injector in injectors:
-            injector.destroy_node()
+            if ros_thread.is_alive():
+                executor_stopped = False
+
+        # Finalize network feedback.
+        if executor_stopped:
+            for injector in injectors:
+                try:
+                    injector.finalize_feedback()
+                except Exception as exc:
+                    print(
+                        f"Network feedback error: {exc}"
+                    )
+                finally:
+                    injector.destroy_node()
+
+        else:
+            print("Network ROS executor did not stop")
 
         # Stop IMU and EKF processes.
         for proc in reversed(sensor_processes):
@@ -850,6 +972,70 @@ def parse_args(args=None):
         default=5.0,
     )
 
+    # Network fault configuration.
+    parser.add_argument(
+        "--network-fault",
+        choices=NETWORK_FAULT_TYPES,
+        default=None,
+    )
+
+    parser.add_argument(
+        "--network-target-robot",
+        type=str,
+        default=None,
+    )
+
+    parser.add_argument(
+        "--network-target-topic",
+        choices=NETWORK_TARGET_TOPICS,
+        default=None,
+    )
+
+    # Network attack parameters.
+    parser.add_argument(
+        "--network-delay-ms",
+        type=float,
+        default=None,
+    )
+
+    parser.add_argument(
+        "--network-loss-probability",
+        type=float,
+        default=None,
+    )
+
+    parser.add_argument(
+        "--network-jitter-ms",
+        type=float,
+        default=None,
+    )
+
+    parser.add_argument(
+        "--network-reorder-probability",
+        type=float,
+        default=None,
+    )
+
+    # Network attack timing.
+    parser.add_argument(
+        "--network-start-time",
+        type=float,
+        default=None,
+    )
+
+    duration_group = parser.add_mutually_exclusive_group()
+
+    duration_group.add_argument(
+        "--network-duration",
+        type=float,
+        default=None,
+    )
+
+    duration_group.add_argument(
+        "--network-continuous",
+        action="store_true",
+    )
+
     return parser.parse_args(args)
 
 
@@ -931,22 +1117,6 @@ def main(args=None):
                         )
                     else:
                         test_case = generator.generate()
-
-                # Isolate sensor attacks from network delay.
-                if options.imu_fault:
-                    for fault in test_case.get("faults", []):
-                        if (
-                            fault["domain"] == "network"
-                            and fault["type"] == "delay"
-                        ):
-                            fault["parameters"]["delay_ms"] = 0
-                elif options.mode == "fixed":
-                    for fault in test_case.get("faults", []):
-                        if (
-                            fault["domain"] == "network"
-                            and fault["type"] == "delay"
-                        ):
-                            fault["parameters"]["delay_ms"] = 0
 
                 # Add acoustic IMU faults.
                 if options.imu_fault:
@@ -1043,11 +1213,77 @@ def main(args=None):
                         start_time=options.lidar_start_time,
                     )
 
+                # Add network faults.
+                if options.network_fault:
+                    parameters = {}
+
+                    parameter_map = {
+                        "delay": (
+                            "delay_ms",
+                            options.network_delay_ms,
+                        ),
+                        "packet_loss": (
+                            "loss_probability",
+                            options.network_loss_probability,
+                        ),
+                        "jitter": (
+                            "jitter_ms",
+                            options.network_jitter_ms,
+                        ),
+                        "reordering": (
+                            "reorder_probability",
+                            options.network_reorder_probability,
+                        ),
+                    }
+
+                    if options.network_fault in parameter_map:
+                        key, value = parameter_map[
+                            options.network_fault
+                        ]
+
+                        if value is not None:
+                            parameters[key] = value
+
+                    if options.network_start_time is not None:
+                        parameters["start_time"] = (
+                            options.network_start_time
+                        )
+                    elif options.mode == "fixed":
+                        parameters["start_time"] = 0.0
+
+                    if options.network_continuous:
+                        if options.network_fault == "interruption":
+                            raise ValueError(
+                                "Interruption requires a finite duration"
+                            )
+
+                        parameters["duration"] = None
+
+                    elif options.network_duration is not None:
+                        parameters["duration"] = (
+                            options.network_duration
+                        )
+
+                    elif (
+                        options.mode == "fixed"
+                        and options.network_fault != "interruption"
+                    ):
+                        parameters["duration"] = None
+
+                    generator.add_network_faults(
+                        test_case,
+                        attack_type=options.network_fault,
+                        target_robot=options.network_target_robot,
+                        target_topic=options.network_target_topic,
+                        parameters=parameters,
+                    )
+
                 # Run test.
                 result = run_test(
                     index,
                     test_case,
                     options.result_file,
+                    seed=options.seed,
                 )
 
                 if result["result"] == "SUCCESS":

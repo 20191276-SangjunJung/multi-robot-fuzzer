@@ -6,12 +6,14 @@ import os
 import signal
 import time
 import random
+import threading
 from collections import deque
 
 import rclpy
 from rclpy.node import Node
 
 from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Imu, LaserScan
 from std_msgs.msg import Float64
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
@@ -53,25 +55,130 @@ class NetworkFaultInjector(Node):
     def __init__(
         self,
         robot_name="tb0_1",
-        delay_ms=300,
+        target_topic="cmd_vel",
+        attack_type=None,
+        parameters=None,
         input_topic=None,
+        output_topic=None,
+        seed=0,
+        feedback_file=None,
     ):
-        super().__init__("network_fault_injector")
+        super().__init__(
+            f"network_fault_injector_{robot_name}_{target_topic}",
+            use_global_arguments=False,
+        )
 
         self.robot_name = robot_name
-        self.delay_sec = delay_ms / 1000.0
+        self.target_topic = target_topic
+        self.attack_type = attack_type
+        self.parameters = dict(parameters or {})
+
+        self.validate_parameters()
+
+        self.start_time = self.parameters.get("start_time", 0.0)
+        self.duration = self.parameters.get("duration", None)
+
+        self.rng = random.Random(seed)
+        self.time_origin = None
         self.queue = deque()
 
+        # Configure message type and topic routing.
+        if target_topic == "cmd_vel":
+            message_type = Twist
+            default_input = f"/{robot_name}/cmd_vel_raw"
+            default_output = f"/{robot_name}/cmd_vel"
+
+        elif target_topic == "odom":
+            message_type = Odometry
+            default_input = f"/{robot_name}/odom"
+            default_output = f"/{robot_name}/odom_faulty"
+
+        else:
+            raise ValueError(
+                f"Unsupported network target: {target_topic}"
+            )
+
+        self.input_topic = input_topic or default_input
+        self.output_topic = output_topic or default_output
+
+        if self.input_topic == self.output_topic:
+            raise ValueError(
+                "Network injector input and output must differ"
+            )
+
+        # Configure network fault parameters.
+        self.delay_sec = (
+            self.parameters.get("delay_ms", 0.0) / 1000.0
+        )
+
+        self.loss_probability = self.parameters.get(
+            "loss_probability", 0.0
+        )
+
+        self.jitter_sec = (
+            self.parameters.get("jitter_ms", 0.0) / 1000.0
+        )
+
+        self.reorder_probability = self.parameters.get(
+            "reorder_probability", 0.0
+        )
+
+        self.pending_message = None
+
+        self.mission_ended = False
+        self.lock = threading.RLock()
+
+        self.feedback_file = feedback_file
+
+        self.feedback = {
+            "domain": "network",
+            "robot": robot_name,
+            "target_topic": target_topic,
+            "attack_type": attack_type,
+            "configured_parameters": dict(self.parameters),
+            "seed": seed,
+            "mission_start_received": False,
+            "attack_triggered": False,
+            "message_count": 0,
+            "attacked_message_count": 0,
+            "published_message_count": 0,
+            "dropped_message_count": 0,
+            "delayed_message_count": 0,
+            "sum_delay_sec": 0.0,
+            "max_delay_sec": 0.0,
+            "swap_attempt_count": 0,
+            "swap_count": 0,
+            "first_attack_elapsed": None,
+            "last_attack_elapsed": None,
+            "mission_ended": False,
+            "discarded_on_shutdown_count": 0,
+            "feedback_complete": False,
+        }
+
+        # Receive the mission start timestamp.
+        start_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+
+        self.start_sub = self.create_subscription(
+            Float64,
+            f"/{robot_name}/mission_start",
+            self.mission_start_callback,
+            start_qos,
+        )
+
         self.subscription = self.create_subscription(
-            Twist,
-            input_topic or f"/{robot_name}/cmd_vel_raw",
-            self.cmd_callback,
+            message_type,
+            self.input_topic,
+            self.message_callback,
             10,
         )
 
         self.publisher = self.create_publisher(
-            Twist,
-            f"/{robot_name}/cmd_vel",
+            message_type,
+            self.output_topic,
             10,
         )
 
@@ -80,21 +187,335 @@ class NetworkFaultInjector(Node):
             self.process_queue,
         )
 
+        if self.feedback_file is not None:
+            self.feedback_timer = self.create_timer(
+                0.5,
+                self.flush_feedback,
+            )
+
+            self.flush_feedback()
+
         print(
             f"Network Fault Injector started: "
-            f"robot={robot_name}, delay={delay_ms} ms"
+            f"robot={robot_name}, "
+            f"topic={target_topic}, "
+            f"attack={attack_type}"
         )
 
-    def cmd_callback(self, msg):
-        release_time = time.time() + self.delay_sec
-        self.queue.append((release_time, msg))
+    def validate_parameters(self):
+        valid_types = (
+            None,
+            "delay",
+            "packet_loss",
+            "jitter",
+            "interruption",
+            "reordering",
+        )
+
+        if self.attack_type not in valid_types:
+            raise ValueError(
+                f"Unsupported network fault: {self.attack_type}"
+            )
+
+        if self.attack_type is None:
+            return
+
+        def validate_value(name, value, minimum, maximum=None):
+            if (
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                or not math.isfinite(value)
+                or value < minimum
+                or (maximum is not None and value > maximum)
+            ):
+                raise ValueError(
+                    f"Invalid network parameter: {name}={value}"
+                )
+
+        # Validate attack timing.
+        start_time = self.parameters.get("start_time", 0.0)
+        duration = self.parameters.get("duration")
+
+        validate_value("start_time", start_time, 0.0)
+
+        if duration is not None:
+            validate_value("duration", duration, 0.0)
+
+            if duration == 0.0:
+                raise ValueError("Attack duration must be positive")
+
+        elif self.attack_type == "interruption":
+            raise ValueError(
+                "Interruption requires a finite duration"
+            )
+
+        # Validate attack-specific parameters.
+        parameter_specs = {
+            "delay": ("delay_ms", 0.0, None),
+            "packet_loss": ("loss_probability", 0.0, 1.0),
+            "jitter": ("jitter_ms", 0.0, None),
+            "reordering": ("reorder_probability", 0.0, 1.0),
+        }
+
+        if self.attack_type in parameter_specs:
+            name, minimum, maximum = parameter_specs[
+                self.attack_type
+            ]
+
+            if name not in self.parameters:
+                raise ValueError(
+                    f"Missing network parameter: {name}"
+                )
+
+            validate_value(
+                name,
+                self.parameters[name],
+                minimum,
+                maximum,
+            )
+
+    def mission_start_callback(self, msg):
+        with self.lock:
+            if self.mission_ended:
+                return
+
+            self.time_origin = msg.data
+            self.feedback["mission_start_received"] = True
+
+    def is_attack_active(self, now):
+        if self.mission_ended:
+            return False
+
+        if self.attack_type is None:
+            return False
+
+        if self.time_origin is None:
+            return False
+
+        elapsed = now - self.time_origin
+
+        if elapsed < self.start_time:
+            return False
+
+        if self.duration is not None:
+            if elapsed >= self.start_time + self.duration:
+                return False
+
+        return True
+
+    def message_callback(self, msg):
+        with self.lock:
+            if self.mission_ended:
+                return
+
+            now = time.monotonic()
+            active = self.is_attack_active(now)
+
+            self.feedback["message_count"] += 1
+
+            # Release pending messages outside the attack window.
+            if not active:
+                self.flush_pending_message()
+
+            delay_sec = 0.0
+
+            if active:
+                elapsed = now - self.time_origin
+
+                self.feedback["attack_triggered"] = True
+                self.feedback["attacked_message_count"] += 1
+
+                if self.feedback["first_attack_elapsed"] is None:
+                    self.feedback["first_attack_elapsed"] = elapsed
+
+                self.feedback["last_attack_elapsed"] = elapsed
+
+                if self.attack_type == "delay":
+                    delay_sec = self.delay_sec
+
+                elif self.attack_type == "packet_loss":
+                    if self.rng.random() < self.loss_probability:
+                        self.feedback["dropped_message_count"] += 1
+                        return
+
+                elif self.attack_type == "jitter":
+                    delay_sec = self.rng.uniform(
+                        0.0,
+                        self.jitter_sec,
+                    )
+
+                elif self.attack_type == "interruption":
+                    self.feedback["dropped_message_count"] += 1
+                    return
+
+                elif self.attack_type == "reordering":
+                    self.handle_reordering(msg, now)
+                    return
+
+            self.enqueue_message(
+                msg,
+                now + delay_sec,
+                now,
+            )
+
+    def publish_message(self, msg, received_time):
+        actual_delay = max(
+            0.0,
+            time.monotonic() - received_time,
+        )
+
+        self.publisher.publish(msg)
+
+        self.feedback["published_message_count"] += 1
+        self.feedback["sum_delay_sec"] += actual_delay
+
+        self.feedback["max_delay_sec"] = max(
+            self.feedback["max_delay_sec"],
+            actual_delay,
+        )
+
+    def handle_reordering(self, msg, received_time):
+        # Bypass reordering when the swap probability is zero.
+        if self.reorder_probability == 0.0:
+            self.publish_message(msg, received_time)
+            return
+
+        # Hold the first message for a possible adjacent swap.
+        if self.pending_message is None:
+            self.pending_message = (msg, received_time)
+            return
+
+        self.feedback["swap_attempt_count"] += 1
+
+        if self.rng.random() < self.reorder_probability:
+            # Deliver the new message before the pending message.
+            self.feedback["swap_count"] += 1
+
+            self.publish_message(msg, received_time)
+
+        else:
+            # Preserve the original order and advance the window.
+            self.publish_message(*self.pending_message)
+
+            self.pending_message = (msg, received_time)
+
+    def flush_pending_message(self):
+        if self.pending_message is not None:
+            self.publish_message(*self.pending_message)
+            self.pending_message = None
+
+    def enqueue_message(
+        self,
+        msg,
+        release_time,
+        received_time,
+    ):
+        # Preserve FIFO ordering across attack boundaries.
+        if self.queue:
+            release_time = max(
+                release_time,
+                self.queue[-1][0],
+            )
+
+        if release_time > received_time:
+            self.feedback["delayed_message_count"] += 1
+
+        self.queue.append((
+            release_time,
+            msg,
+            received_time,
+        ))
+
+        self.process_queue()
 
     def process_queue(self):
-        now = time.time()
+        with self.lock:
+            if self.mission_ended:
+                return
 
-        while self.queue and self.queue[0][0] <= now:
-            _, msg = self.queue.popleft()
-            self.publisher.publish(msg)
+            now = time.monotonic()
+
+            if (
+                self.attack_type == "reordering"
+                and not self.is_attack_active(now)
+            ):
+                self.flush_pending_message()
+
+            while self.queue and self.queue[0][0] <= now:
+                _, msg, received_time = self.queue.popleft()
+
+                self.publish_message(msg, received_time)
+
+    def end_mission(self):
+        with self.lock:
+            if self.mission_ended:
+                return
+
+            self.mission_ended = True
+            self.feedback["mission_ended"] = True
+
+            # Discard messages remaining at mission termination.
+            discarded = len(self.queue)
+
+            if self.pending_message is not None:
+                discarded += 1
+
+            self.feedback[
+                "discarded_on_shutdown_count"
+            ] += discarded
+
+            self.queue.clear()
+            self.pending_message = None
+
+            # Stop the robot without applying network faults.
+            if self.target_topic == "cmd_vel":
+                if rclpy.ok(context=self.context):
+                    self.publisher.publish(Twist())
+
+    def flush_feedback(self):
+        with self.lock:
+            if self.feedback_file is None:
+                return
+
+            data = dict(self.feedback)
+
+            published = data["published_message_count"]
+            attacked = data["attacked_message_count"]
+            swap_attempts = data["swap_attempt_count"]
+
+            data["mean_delay_sec"] = (
+                data["sum_delay_sec"] / published
+                if published > 0
+                else None
+            )
+
+            data["observed_loss_probability"] = (
+                data["dropped_message_count"] / attacked
+                if attacked > 0
+                else None
+            )
+
+            data["observed_swap_probability"] = (
+                data["swap_count"] / swap_attempts
+                if swap_attempts > 0
+                else None
+            )
+
+            data["queued_message_count"] = len(self.queue)
+
+            data["pending_message_count"] = (
+                1 if self.pending_message is not None else 0
+            )
+
+            save_fault_feedback(
+                self.feedback_file,
+                data,
+            )
+
+    def finalize_feedback(self):
+        with self.lock:
+            self.feedback["feedback_complete"] = True
+            self.flush_feedback()
 
 
 

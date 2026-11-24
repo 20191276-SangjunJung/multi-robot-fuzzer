@@ -16,6 +16,7 @@ class Follow(Node):
         follow_distance=0.8,
         tolerance=0.1,
         timeout=15.0,
+        odom_topics=None,
     ):
         super().__init__("follow_node")
         self._local_executor = SingleThreadedExecutor(context=self.context)
@@ -33,15 +34,23 @@ class Follow(Node):
             f"/{follower_name}/cmd_vel_raw",
             10,
         )
+        odom_topics = odom_topics or {}
+
         self.leader_odom_sub = self.create_subscription(
             Odometry,
-            f"/{leader_name}/odom",
+            odom_topics.get(
+                leader_name,
+                f"/{leader_name}/odom",
+            ),
             self.leader_odom_callback,
             10,
         )
         self.follower_odom_sub = self.create_subscription(
             Odometry,
-            f"/{follower_name}/odom",
+            odom_topics.get(
+                follower_name,
+                f"/{follower_name}/odom",
+            ),
             self.follower_odom_callback,
             10,
         )

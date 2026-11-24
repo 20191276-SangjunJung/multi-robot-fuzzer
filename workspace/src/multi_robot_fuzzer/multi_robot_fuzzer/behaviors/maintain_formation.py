@@ -19,6 +19,7 @@ class MaintainFormation(Node):
         tolerance=0.15,
         timeout=15.0,
         continuous=False,
+        odom_topics=None,
     ):
         super().__init__("maintain_formation_node")
 
@@ -45,10 +46,15 @@ class MaintainFormation(Node):
         # 각 follower의 V-formation offset 생성
         self.formation_offsets = self.generate_formation_offsets()
 
-        # Leader odom 구독
+        odom_topics = odom_topics or {}
+
+        # Subscribe to leader odometry.
         self.leader_odom_sub = self.create_subscription(
             Odometry,
-            f"/{leader_name}/odom",
+            odom_topics.get(
+                leader_name,
+                f"/{leader_name}/odom",
+            ),
             self.leader_odom_callback,
             10,
         )
@@ -66,7 +72,10 @@ class MaintainFormation(Node):
 
             subscription = self.create_subscription(
                 Odometry,
-                f"/{follower_name}/odom",
+                odom_topics.get(
+                    follower_name,
+                    f"/{follower_name}/odom",
+                ),
                 lambda msg, name=follower_name:
                     self.follower_odom_callback(msg, name),
                 10,

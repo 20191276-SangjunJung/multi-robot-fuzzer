@@ -19,9 +19,10 @@ class ExploreArea(Node):
     def __init__(self, robot_name, waypoints=None, bounds=None,
                  resolution=0.25, target_coverage=0.75, timeout=120.0,
                  goal_timeout=25.0, sensor_range=2.0, goal_tolerance=0.15,
-                 mode="waypoint"):
+                 mode="waypoint", odom_topic=None):
         super().__init__(f"explore_area_{robot_name}")
         self.robot_name = robot_name
+        self.odom_topic = odom_topic or f"/{robot_name}/odom"
         self.mode = mode
         self.timeout = float(timeout)
         self.goal_timeout = float(goal_timeout)
@@ -67,7 +68,7 @@ class ExploreArea(Node):
         self.yaw = None
         self._lock = threading.Lock()
         self._executor = SingleThreadedExecutor(context=self.context)
-        self.create_subscription(Odometry, f'/{robot_name}/odom', self._odom_cb, 10)
+        self.create_subscription(Odometry, self.odom_topic, self._odom_cb, 10)
         self.create_subscription(LaserScan, f'/{robot_name}/scan', self._scan_cb, 10)
 
     def _cell(self, x, y):
@@ -174,6 +175,7 @@ class ExploreArea(Node):
                 goal_y=gy,
                 tolerance=self.goal_tolerance,
                 timeout=min(self.goal_timeout, remaining),
+                odom_topic=self.odom_topic,
             )
 
             stop_watcher_done = threading.Event()
@@ -261,9 +263,14 @@ class ExploreArea(Node):
                     return False, self.coverage(), time.monotonic()-started
                 idx,gx,gy = goal
                 self.get_logger().info(f'Exploring goal ({gx:.2f}, {gy:.2f}), coverage={cov:.3f}')
-                mover = MoveToGoal(robot_name=self.robot_name,goal_x=gx,goal_y=gy,
-                                   tolerance=self.goal_tolerance,
-                                   timeout=min(self.goal_timeout,remaining))
+                mover = MoveToGoal(
+                    robot_name=self.robot_name,
+                    goal_x=gx,
+                    goal_y=gy,
+                    tolerance=self.goal_tolerance,
+                    timeout=min(self.goal_timeout, remaining),
+                    odom_topic=self.odom_topic,
+                )
                 # A mission-level stop needs to propagate to the active movement.
                 def propagate_stop():
                     while not getattr(mover,'_finished',False):
