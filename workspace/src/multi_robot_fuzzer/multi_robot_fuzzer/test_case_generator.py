@@ -1,6 +1,10 @@
-
 import math
 import random
+from pathlib import Path
+from collections import deque
+
+import numpy as np
+import yaml
 
 
 WORLD_CONFIGS = {
@@ -46,6 +50,20 @@ MISSION_NAMES = [
     "rendezvous",
 ]
 
+APPLICATION_MISSIONS = {
+    "internal": MISSION_NAMES,
+    "nav2": [
+        "navigation",
+    ],
+}
+
+APPLICATION_WORLDS = {
+    "internal": list(WORLD_CONFIGS.keys()),
+    "nav2": [
+        "turtlebot3_world",
+    ],
+}
+
 NETWORK_FAULT_TYPES = [
     "delay",
     "packet_loss",
@@ -71,6 +89,9 @@ NETWORK_FINITE_PROBABILITY = 0.2
 
 MIN_GOAL_DISTANCE = 0.8
 MIN_ROBOT_DISTANCE = 0.5
+
+MAP_DIR = Path(__file__).resolve().parent.parent / "config" / "maps"
+MAP_CLEARANCE = 0.15
 
 
 class TestCaseGenerator:
@@ -113,6 +134,112 @@ class TestCaseGenerator:
 
         raise ValueError(
             f"Cannot generate spawn and goal in {world}"
+        )
+
+    def generate_map_spawn_and_goal(self, world):
+        map_path = MAP_DIR / f"{world}.yaml"
+
+        with map_path.open() as f:
+            config = yaml.safe_load(f)
+
+        image_path = map_path.parent / config["image"]
+        resolution = config["resolution"]
+        origin_x, origin_y, origin_yaw = config["origin"]
+
+        if origin_yaw != 0.0:
+            raise ValueError("Rotated maps are not supported")
+
+        with image_path.open("rb") as f:
+            if f.readline().strip() != b"P5":
+                raise ValueError("Unsupported PGM format")
+
+            line = f.readline()
+            while line.startswith(b"#"):
+                line = f.readline()
+
+            width, height = map(int, line.split())
+            maxval = int(f.readline())
+
+            if maxval != 255:
+                raise ValueError("Unsupported PGM depth")
+
+            image = np.frombuffer(
+                f.read(), dtype=np.uint8
+            ).reshape(height, width)
+
+        occupancy = image.astype(float) / 255.0
+
+        if not config.get("negate", 0):
+            occupancy = 1.0 - occupancy
+
+        free = occupancy < config["free_thresh"]
+
+        radius = math.ceil(MAP_CLEARANCE / resolution)
+
+        padded = np.pad(
+            free, radius, constant_values=False
+        )
+        valid = free.copy()
+
+        for dy in range(-radius, radius + 1):
+            for dx in range(-radius, radius + 1):
+                if dx * dx + dy * dy <= radius * radius:
+                    valid &= padded[
+                        radius + dy:radius + dy + height,
+                        radius + dx:radius + dx + width
+                    ]
+
+        candidates = [
+            tuple(map(int, cell))
+            for cell in np.argwhere(valid)
+        ]
+
+        if not candidates:
+            raise ValueError(f"No valid positions in {world}")
+
+        def to_position(cell):
+            row, col = cell
+
+            return {
+                "x": origin_x + (col + 0.5) * resolution,
+                "y": origin_y + (height - row - 0.5) * resolution,
+            }
+
+        for _ in range(100):
+            start_cell = random.choice(candidates)
+            start = to_position(start_cell)
+
+            visited = {start_cell}
+            queue = deque([start_cell])
+            goals = []
+
+            while queue:
+                row, col = queue.popleft()
+                position = to_position((row, col))
+
+                if self.distance(start, position) >= MIN_GOAL_DISTANCE:
+                    goals.append(position)
+
+                for dr, dc in [
+                    (-1, 0), (1, 0), (0, -1), (0, 1)
+                ]:
+                    nr, nc = row + dr, col + dc
+
+                    if (
+                        0 <= nr < height
+                        and 0 <= nc < width
+                        and valid[nr, nc]
+                        and (nr, nc) not in visited
+                    ):
+                        visited.add((nr, nc))
+                        queue.append((nr, nc))
+
+            if goals:
+                goal = random.choice(goals)
+                return self.generate_spawn(start), goal
+
+        raise ValueError(
+            f"Cannot generate valid map positions in {world}"
         )
 
     def generate_robot_positions(self, world, count):
@@ -172,6 +299,25 @@ class TestCaseGenerator:
         ]
 
         return robots, behaviors
+
+    def generate_nav2_navigation(self, world):
+        spawn, goal = self.generate_map_spawn_and_goal(world)
+
+        robots = [
+            {
+                "name": "tb0_1",
+                "spawn": spawn,
+            }
+        ]
+
+        parameters = {
+            "robot": "tb0_1",
+            "goal_x": goal["x"],
+            "goal_y": goal["y"],
+            "goal_yaw": 0.0,
+        }
+
+        return robots, parameters
 
     def generate_leader_follower(self, world):
         spawn, goal = self.generate_spawn_and_goal(world)
@@ -609,23 +755,75 @@ class TestCaseGenerator:
 
         return test_case
 
-    def generate(self, mission_name=None, world=None):
-        if mission_name is None:
-            mission_name = random.choice(MISSION_NAMES)
+    def generate_application(self, application, mission_name, world):
+        if application == "nav2":
+            if mission_name == "navigation":
+                robots, parameters = (
+                    self.generate_nav2_navigation(world)
+                )
+            else:
+                raise ValueError(
+                    f"Unsupported Nav2 mission: {mission_name}"
+                )
 
-        if mission_name not in MISSION_NAMES:
+        else:
             raise ValueError(
-                f"Unknown mission: {mission_name}"
+                f"Unsupported application: {application}"
+            )
+
+        return {
+            "application": application,
+            "scenario": {
+                "world": world,
+                "robots": robots,
+            },
+            "mission": {
+                "name": mission_name,
+                "parameters": parameters,
+            },
+            "faults": [],
+        }
+
+    def generate(
+        self,
+        mission_name=None,
+        world=None,
+        application="internal",
+    ):
+        if application not in APPLICATION_MISSIONS:
+            raise ValueError(
+                f"Unknown application: {application}"
+            )
+
+        supported_missions = APPLICATION_MISSIONS[application]
+        supported_worlds = APPLICATION_WORLDS[application]
+
+        if mission_name is None:
+            mission_name = random.choice(supported_missions)
+
+        if mission_name not in supported_missions:
+            raise ValueError(
+                f"Unsupported mission for {application}: "
+                f"{mission_name}"
             )
 
         if world is None:
-            world = random.choice(
-                list(WORLD_CONFIGS.keys())
+            world = random.choice(supported_worlds)
+
+        if world not in supported_worlds:
+            raise ValueError(
+                f"Unsupported world for {application}: {world}"
             )
 
-        if world not in WORLD_CONFIGS:
-            raise ValueError(f"Unknown world: {world}")
+        # External application
+        if application != "internal":
+            return self.generate_application(
+                application,
+                mission_name,
+                world,
+            )
 
+        # Internal mission and behavior
         if mission_name == "navigation":
             robots, behaviors = self.generate_navigation(world)
 
@@ -652,6 +850,7 @@ class TestCaseGenerator:
             robots, behaviors = self.generate_rendezvous(world)
 
         return {
+            "application": application,
             "scenario": {
                 "world": world,
                 "robots": robots,

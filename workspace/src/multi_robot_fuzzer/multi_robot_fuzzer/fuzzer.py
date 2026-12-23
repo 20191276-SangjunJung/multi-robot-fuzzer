@@ -26,6 +26,12 @@ from multi_robot_fuzzer.test_case_generator import (
     NETWORK_FAULT_TYPES,
     NETWORK_TARGET_TOPICS,
 )
+from multi_robot_fuzzer.application_executor import ApplicationExecutor
+from multi_robot_fuzzer.applications.nav2 import (
+    Nav2Interface,
+    get_robot_state_publisher_command,
+    get_nav2_command,
+)
 
 
 TEST_COUNT = 3
@@ -38,24 +44,40 @@ INJECTOR_SCRIPT = (
 )
 
 
-def start_process(command):
-    proc = subprocess.Popen(
-        command,
-        start_new_session=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
+def start_process(command, log_file=None):
+    if log_file is not None:
+        log_path = Path(log_file)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+
+        with log_path.open("a") as log:
+            proc = subprocess.Popen(
+                command,
+                start_new_session=True,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+    else:
+        proc = subprocess.Popen(
+            command,
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
 
     time.sleep(0.4)
 
     if proc.poll() is not None:
+        error = (
+            proc.stderr.read().decode(errors="replace")
+            if proc.stderr is not None
+            else f"exit code={proc.returncode}, log={log_file}"
+        )
+
         raise RuntimeError(
-            f"Process failed: {command} "
-            f"({proc.stderr.read().decode(errors='replace')})"
+            f"Process failed: {command} ({error})"
         )
 
     return proc
-
 
 def stop_process(proc):
     if proc.poll() is None:
@@ -188,6 +210,7 @@ def run_test(test_number, test_case, result_file, seed=42):
 
     injectors = []
     sensor_processes = []
+    application_processes = []
     start_nodes = []
 
     ros_executor = None
@@ -475,12 +498,71 @@ def run_test(test_number, test_case, result_file, seed=42):
             if fault["topic"] == "odom"
         }
 
-        # Prepare mission executor.
-        mission_executor = MissionExecutor(
-            mission_spec,
-            timeout=120.0,
-            odom_topics=odom_topics,
-        )
+        # Prepare executor.
+        application = test_case.get("application", "internal")
+
+        if application == "internal":
+            mission_executor = MissionExecutor(
+                mission_spec,
+                timeout=120.0,
+                odom_topics=odom_topics,
+            )
+
+        elif application == "nav2":
+            robot_name = robots[0]["name"]
+            world = scenario_spec["world"]
+
+            lidar_targets = {
+                fault["target"]
+                for fault in lidar_faults
+            }
+
+            scan_topic = (
+                f"/{robot_name}/scan_faulty"
+                if robot_name in lidar_targets
+                else f"/{robot_name}/scan"
+            )
+
+            odom_topic = odom_topics.get(
+                robot_name,
+                (
+                    f"/{robot_name}/odometry/filtered"
+                    if robot_name in imu_targets
+                    else f"/{robot_name}/odom"
+                ),
+            )
+
+            application_processes.append(
+                start_process(
+                    get_robot_state_publisher_command(robot_name),
+                    log_file="/workspace/logs/robot_state_publisher.log",
+                )
+            )
+
+            application_processes.append(
+                start_process(
+                    get_nav2_command(
+                        robot_name=robot_name,
+                        world=world,
+                        scan_topic=scan_topic,
+                        odom_topic=odom_topic,
+                        cmd_vel_topic=f"/{robot_name}/cmd_vel_raw",
+                    ),
+                    log_file="/workspace/logs/nav2.log",
+                )
+            )
+
+            mission_executor = ApplicationExecutor(
+                application=Nav2Interface(),
+                mission_spec=mission_spec,
+                scenario_spec=scenario_spec,
+                timeout=120.0,
+            )
+
+        else:
+            raise ValueError(
+                f"Unsupported application: {application}"
+            )
 
         def prepare(execution):
             nonlocal ros_executor, ros_thread
@@ -657,6 +739,10 @@ def run_test(test_number, test_case, result_file, seed=42):
         )
 
     finally:
+        # Stop external application processes.
+        for proc in reversed(application_processes):
+            stop_process(proc)
+
         # Ensure network injectors are stopped.
         for injector in injectors:
             try:
@@ -829,6 +915,12 @@ def parse_args(args=None):
         "--mode",
         choices=["random", "fixed"],
         default="random",
+    )
+
+    parser.add_argument(
+        "--application",
+        choices=["internal", "nav2"],
+        default="internal",
     )
 
     parser.add_argument(
@@ -1108,15 +1200,19 @@ def main(args=None):
                     test_case = generator.generate(
                         mission_name=options.mission,
                         world=options.world,
+                        application=options.application,
                     )
                 else:
                     if options.imu_fault:
                         test_case = generator.generate(
                             mission_name=options.mission,
                             world=options.world,
+                            application=options.application,
                         )
                     else:
-                        test_case = generator.generate()
+                        test_case = generator.generate(
+                            application=options.application,
+                        )
 
                 # Add acoustic IMU faults.
                 if options.imu_fault:
