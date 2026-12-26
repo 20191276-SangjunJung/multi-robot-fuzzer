@@ -116,7 +116,10 @@ class ScenarioManager:
             f"was not available within {timeout} seconds."
         )
 
-    def spawn_robot(self, robot_name, x, y, yaw=0.0):
+    def spawn_robot(
+        self, robot_name, x, y, yaw=0.0,
+        publish_odom_tf=True,
+    ):
         namespace = f"/{robot_name}"
 
         print("\n================================")
@@ -128,13 +131,27 @@ class ScenarioManager:
         print(f"Yaw       : {yaw}")
         print("================================\n")
 
+        sdf_args = ["-file", ROBOT_SDF]
+        sdf_input = None
+
+        if not publish_odom_tf:
+            with open(ROBOT_SDF, "r") as f:
+                sdf_input = f.read()
+
+            sdf_input = sdf_input.replace(
+                "<publish_odom_tf>true</publish_odom_tf>",
+                "<publish_odom_tf>false</publish_odom_tf>",
+            )
+
+            sdf_args = ["-stdin"]
+
         command = [
             "ros2",
             "run",
             "gazebo_ros",
             "spawn_entity.py",
             "-entity", robot_name,
-            "-file", ROBOT_SDF,
+            *sdf_args,
             "-robot_namespace", namespace,
             "-x", str(x),
             "-y", str(y),
@@ -144,6 +161,8 @@ class ScenarioManager:
 
         result = subprocess.run(
             command,
+            input=sdf_input,
+            text=True,
             stdout=self.gazebo_log,
             stderr=subprocess.STDOUT,
         )

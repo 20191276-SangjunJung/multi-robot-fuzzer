@@ -1,3 +1,8 @@
+import math
+
+NAV2_POSITION_TOLERANCE = 0.25
+NAV2_YAW_TOLERANCE = 0.25
+
 class BugOracle:
     """Evaluate mission semantics; never manage ROS threads or lifecycle."""
 
@@ -128,3 +133,83 @@ class BugOracle:
             return outcome('FAILURE', 'rendezvous_not_verified')
 
         return outcome('FAILURE', f'unknown_mission: {name}')
+
+    def evaluate_nav2(self, mission_spec, execution_result):
+        status = execution_result.get('status', 'ERROR')
+        reason = execution_result.get('reason')
+
+        def outcome(result, explanation):
+            return {
+                'result': result,
+                'reason': explanation,
+                'mission_status': status,
+            }
+
+        if mission_spec['name'] != 'navigation':
+            return outcome('FAILURE', 'unsupported_nav2_mission')
+
+        parameters = mission_spec['parameters']
+
+        observation = execution_result.get(
+            'behavior_results', {}
+        ).get('ground_truth', {})
+
+        pose = observation.get('final_pose')
+
+        if pose is not None:
+            position_error = math.hypot(
+                pose['x'] - parameters['goal_x'],
+                pose['y'] - parameters['goal_y'],
+            )
+
+            yaw_diff = pose['yaw'] - parameters['goal_yaw']
+
+            yaw_error = abs(
+                math.atan2(
+                    math.sin(yaw_diff),
+                    math.cos(yaw_diff),
+                )
+            )
+
+            observation['position_error'] = position_error
+            observation['yaw_error'] = yaw_error
+
+            print(
+                f"[Oracle] Actual pose: "
+                f"({pose['x']:.3f}, "
+                f"{pose['y']:.3f}, "
+                f"{pose['yaw']:.3f})"
+            )
+
+            print(
+                f"[Oracle] Position error: "
+                f"{position_error:.3f} m"
+            )
+
+            print(
+                f"[Oracle] Yaw error: "
+                f"{yaw_error:.3f} rad"
+            )
+
+        if status != 'COMPLETED':
+            return outcome(
+                'FAILURE',
+                f"{status}: {reason or 'mission_not_completed'}",
+            )
+
+        if pose is None:
+            return outcome('FAILURE', 'ground_truth_unavailable')
+
+        if position_error > NAV2_POSITION_TOLERANCE:
+            return outcome(
+                'FAILURE',
+                'nav2_position_tolerance_exceeded',
+            )
+
+        if yaw_error > NAV2_YAW_TOLERANCE:
+            return outcome(
+                'FAILURE',
+                'nav2_yaw_tolerance_exceeded',
+            )
+
+        return outcome('SUCCESS', 'navigation_verified')

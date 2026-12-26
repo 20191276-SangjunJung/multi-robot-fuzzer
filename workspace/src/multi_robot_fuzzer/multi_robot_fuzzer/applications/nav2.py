@@ -3,14 +3,12 @@ import math
 from pathlib import Path
 import rclpy
 
-from lifecycle_msgs.msg import State
-from lifecycle_msgs.srv import GetState
-
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.parameter import Parameter
 from rclpy.action import ActionClient
 
 from nav2_msgs.action import NavigateToPose
+from nav2_msgs.srv import ManageLifecycleNodes
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from action_msgs.msg import GoalStatus
 
@@ -85,7 +83,7 @@ ld = LaunchDescription([
                 'map': {str(map_path)!r},
                 'params_file': {NAV2_PARAMS!r},
                 'use_sim_time': 'True',
-                'autostart': 'True',
+                'autostart': 'False',
                 'slam': 'False',
                 'use_composition': 'False',
                 'log_level': 'info',
@@ -226,54 +224,44 @@ class Nav2Interface:
 
         return future.result()
 
-    def _wait_active(self, node_name, deadline):
+    def _startup(self, manager_name, deadline):
         client = self.node.create_client(
-            GetState,
-            f"/{node_name}/get_state",
+            ManageLifecycleNodes,
+            f"/{manager_name}/manage_nodes",
         )
 
         try:
-            while rclpy.ok():
-                remaining = deadline - time.monotonic()
+            remaining = deadline - time.monotonic()
 
-                if remaining <= 0:
-                    raise TimeoutError(
-                        f"{node_name} activation timeout"
-                    )
-
-                if not client.wait_for_service(
-                    timeout_sec=min(1.0, remaining)
-                ):
-                    continue
-
-                future = client.call_async(
-                    GetState.Request()
+            if remaining <= 0 or not client.wait_for_service(
+                timeout_sec=remaining
+            ):
+                raise TimeoutError(
+                    f"{manager_name} service unavailable"
                 )
 
-                response = self._wait_future(
-                    future,
-                    min(
-                        2.0,
-                        deadline - time.monotonic(),
-                    ),
+            request = ManageLifecycleNodes.Request()
+            request.command = ManageLifecycleNodes.Request.STARTUP
+
+            future = client.call_async(request)
+
+            response = self._wait_future(
+                future,
+                deadline - time.monotonic(),
+            )
+
+            if response is None:
+                raise TimeoutError(
+                    f"{manager_name} startup timeout"
                 )
 
-                if response is None:
-                    client.remove_pending_request(future)
-                    continue
-
-                if (
-                    response.current_state.id
-                    == State.PRIMARY_STATE_ACTIVE
-                ):
-                    return
-
-                time.sleep(0.2)
+            if not response.success:
+                raise RuntimeError(
+                    f"{manager_name} startup failed"
+                )
 
         finally:
             self.node.destroy_client(client)
-
-        raise RuntimeError("ROS shutdown during startup")
 
     def prepare(self, mission_spec, scenario_spec):
         self._validate(mission_spec, scenario_spec)
@@ -298,8 +286,11 @@ class Nav2Interface:
             time.monotonic() + self.startup_timeout
         )
 
-        # Wait for AMCL initialization.
-        self._wait_active("amcl", deadline)
+        # Initialize localization.
+        self._startup(
+            "lifecycle_manager_localization",
+            deadline,
+        )
 
         while rclpy.ok():
             if time.monotonic() >= deadline:
@@ -328,14 +319,11 @@ class Nav2Interface:
             spawn["yaw"],
         )
 
-        # Wait for navigation nodes.
-        for node_name in (
-            "planner_server",
-            "controller_server",
-            "bt_navigator",
-            "velocity_smoother",
-        ):
-            self._wait_active(node_name, deadline)
+        # Initialize navigation.
+        self._startup(
+            "lifecycle_manager_navigation",
+            deadline,
+        )
 
         remaining = deadline - time.monotonic()
 

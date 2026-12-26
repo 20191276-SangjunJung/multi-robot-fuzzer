@@ -80,14 +80,59 @@ def start_process(command, log_file=None):
     return proc
 
 def stop_process(proc):
-    if proc.poll() is None:
-        os.killpg(proc.pid, signal.SIGTERM)
+    pgid = proc.pid
+
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        proc.wait()
+        return
+
+    deadline = time.monotonic() + 5.0
+
+    while time.monotonic() < deadline:
+        proc.poll()
 
         try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
             proc.wait()
+            return
+
+        time.sleep(0.1)
+
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+    proc.wait()
+
+
+def get_ground_truth_pose(robot_name):
+    result = subprocess.run(
+        ["gz", "model", "-m", robot_name, "-p"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5.0,
+    )
+
+    x, y, z, roll, pitch, yaw = map(
+        float, result.stdout.strip().split()
+    )
+
+    if not all(
+        math.isfinite(v)
+        for v in (x, y, z, roll, pitch, yaw)
+    ):
+        raise ValueError("Invalid ground truth pose")
+
+    return {
+        "x": x,
+        "y": y,
+        "yaw": yaw,
+    }
 
 
 CSV_FIELDS = [
@@ -238,6 +283,15 @@ def run_test(test_number, test_case, result_file, seed=42):
                 x=spawn["x"],
                 y=spawn["y"],
                 yaw=spawn["yaw"],
+                publish_odom_tf=not (
+                    test_case.get("application", "internal") == "nav2"
+                    and any(
+                        fault.get("domain") == "sensor"
+                        and fault.get("sensor") == "imu"
+                        and fault["target"] == robot["name"]
+                        for fault in faults
+                    )
+                ),
             )
 
         # Collect LiDAR faults.
@@ -443,6 +497,13 @@ def run_test(test_number, test_case, result_file, seed=42):
                     raise RuntimeError(
                         "odom0_config not found "
                         "in EKF config"
+                    )
+
+                if test_case.get("application", "internal") == "nav2":
+                    config = config.replace(
+                        "publish_tf: false",
+                        "publish_tf: true",
+                        1,
                     )
 
                 config_file = Path(
@@ -721,6 +782,23 @@ def run_test(test_number, test_case, result_file, seed=42):
             on_finished=signal_mission_end,
         )
 
+        # Collect ground truth for Nav2.
+        if application == "nav2":
+            observation = {}
+
+            try:
+                observation["final_pose"] = (
+                    get_ground_truth_pose(robots[0]["name"])
+                )
+
+            except Exception as exc:
+                observation["final_pose"] = None
+                observation["error"] = repr(exc)
+
+            execution_result["behavior_results"][
+                "ground_truth"
+            ] = observation
+
     except Exception as exc:
         execution_result = {
             "status": "ERROR",
@@ -828,10 +906,16 @@ def run_test(test_number, test_case, result_file, seed=42):
     # Evaluate mission result.
     oracle = BugOracle()
 
-    result = oracle.evaluate(
-        mission_spec,
-        execution_result,
-    )
+    if test_case.get("application", "internal") == "nav2":
+        result = oracle.evaluate_nav2(
+            mission_spec,
+            execution_result,
+        )
+    else:
+        result = oracle.evaluate(
+            mission_spec,
+            execution_result,
+        )
 
     print(
         f"Test #{test_number}: "
