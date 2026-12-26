@@ -85,7 +85,7 @@ ld = LaunchDescription([
                 'use_sim_time': 'True',
                 'autostart': 'False',
                 'slam': 'False',
-                'use_composition': 'False',
+                'use_composition': 'True',
                 'log_level': 'info',
             }}.items(),
         ),
