@@ -21,6 +21,7 @@ from multi_robot_fuzzer.scenario_manager import ScenarioManager
 from multi_robot_fuzzer.mission_executor import MissionExecutor
 from multi_robot_fuzzer.fault_injector import NetworkFaultInjector
 from multi_robot_fuzzer.bug_oracle import BugOracle
+from multi_robot_fuzzer.execution_monitor import ExecutionMonitor
 from multi_robot_fuzzer.test_case_generator import (
     TestCaseGenerator,
     NETWORK_FAULT_TYPES,
@@ -244,6 +245,10 @@ def run_test(test_number, test_case, result_file, seed=42):
     )
 
     scenario = ScenarioManager()
+
+    execution_monitor = ExecutionMonitor(
+        [robot["name"] for robot in robots]
+    )
 
     feedback_dir = Path(
         "/workspace/logs/fault_feedback"
@@ -613,6 +618,11 @@ def run_test(test_number, test_case, result_file, seed=42):
                 )
             )
 
+            execution_monitor.watch_application(
+                application_processes[-1],
+                "/workspace/logs/nav2.log",
+            )
+
             mission_executor = ApplicationExecutor(
                 application=Nav2Interface(),
                 mission_spec=mission_spec,
@@ -728,6 +738,7 @@ def run_test(test_number, test_case, result_file, seed=42):
 
         # Publish a shared mission start timestamp.
         def signal_mission_start(execution):
+            execution_monitor.begin_mission()
             active_faults = (
                 imu_faults
                 + lidar_faults
@@ -772,8 +783,12 @@ def run_test(test_number, test_case, result_file, seed=42):
 
         # Stop network injectors at mission termination.
         def signal_mission_end(execution):
+            execution_monitor.end_mission()
             for injector in injectors:
                 injector.end_mission()
+
+        # Start execution monitor.
+        execution_monitor.start()
 
         # Execute mission.
         execution_result = mission_executor.execute(
@@ -817,6 +832,15 @@ def run_test(test_number, test_case, result_file, seed=42):
         )
 
     finally:
+        # Collect execution monitoring results.
+        execution_result["behavior_results"][
+            "collision_monitor"
+        ] = execution_monitor.stop()
+
+        execution_result["behavior_results"][
+            "application_status"
+        ] = execution_monitor.collect_application_status()
+
         # Stop external application processes.
         for proc in reversed(application_processes):
             stop_process(proc)
@@ -903,19 +927,15 @@ def run_test(test_number, test_case, result_file, seed=42):
                 "error": repr(exc),
             }
 
-    # Evaluate mission result.
+    # Evaluate test result.
     oracle = BugOracle()
 
-    if test_case.get("application", "internal") == "nav2":
-        result = oracle.evaluate_nav2(
-            mission_spec,
-            execution_result,
-        )
-    else:
-        result = oracle.evaluate(
-            mission_spec,
-            execution_result,
-        )
+    result = oracle.evaluate_test(
+        application=test_case.get("application", "internal"),
+        mission_spec=mission_spec,
+        execution_result=execution_result,
+        robot_names=[robot["name"] for robot in robots],
+    )
 
     print(
         f"Test #{test_number}: "

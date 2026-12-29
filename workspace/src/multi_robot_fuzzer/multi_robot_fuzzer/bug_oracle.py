@@ -213,3 +213,174 @@ class BugOracle:
             )
 
         return outcome('SUCCESS', 'navigation_verified')
+
+    @staticmethod
+    def evaluate_collision(execution_result, robot_names):
+        observation = execution_result.get(
+            "behavior_results", {}
+        ).get("collision_monitor", {})
+
+        robot_names = set(robot_names)
+
+        normal_ground_links = {
+            "wheel_left_link",
+            "wheel_right_link",
+            "caster_back_link",
+        }
+
+        collisions = []
+
+        for collision1, collision2 in observation.get("contacts", []):
+            parts1 = collision1.split("::")
+            parts2 = collision2.split("::")
+
+            model1 = parts1[0]
+            model2 = parts2[0]
+
+            # Ignore contacts unrelated to robots.
+            if model1 not in robot_names and model2 not in robot_names:
+                continue
+
+            # Ignore self-contact.
+            if model1 == model2:
+                continue
+
+            # Ignore normal ground contact.
+            if model1 == "ground_plane":
+                if len(parts2) > 1 and parts2[1] in normal_ground_links:
+                    continue
+
+            if model2 == "ground_plane":
+                if len(parts1) > 1 and parts1[1] in normal_ground_links:
+                    continue
+
+            collisions.append([collision1, collision2])
+
+        observation["collisions"] = collisions
+
+        if collisions:
+            print("[Oracle] Collision detected")
+
+            for collision1, collision2 in collisions:
+                print(f"  {collision1} <-> {collision2}")
+
+            return {
+                "result": "FAILURE",
+                "reason": "collision_detected",
+                "mission_status": execution_result["status"],
+            }
+
+        if observation.get("status") != "complete":
+            print("[Oracle] Collision monitoring unavailable")
+
+            if execution_result["status"] == "COMPLETED":
+                return {
+                    "result": "FAILURE",
+                    "reason": "collision_monitor_unavailable",
+                    "mission_status": execution_result["status"],
+                }
+
+            return None
+
+        print("[Oracle] No collision detected")
+        return None
+
+    def evaluate_test(
+        self,
+        application,
+        mission_spec,
+        execution_result,
+        robot_names,
+    ):
+        if application == "nav2":
+            mission_result = self.evaluate_nav2(
+                mission_spec,
+                execution_result,
+            )
+        else:
+            mission_result = self.evaluate(
+                mission_spec,
+                execution_result,
+            )
+
+        general_result = self.evaluate_general(
+            execution_result,
+            robot_names,
+        )
+
+        if general_result is not None:
+            return general_result
+
+        return mission_result
+
+    @staticmethod
+    def evaluate_software_crash(execution_result):
+        observation = execution_result.get(
+            "behavior_results", {}
+        ).get("application_status", {})
+
+        if observation.get("status") in (
+            "not_applicable",
+            "not_started",
+        ):
+            return None
+
+        returncode = observation.get("returncode")
+
+        abnormal_exits = [
+            process
+            for process in observation.get("process_exits", [])
+            if process["exit_code"] != 0
+        ]
+
+        if returncode not in (None, 0) or abnormal_exits:
+            print("[Oracle] Software crash detected")
+
+            if returncode not in (None, 0):
+                print(f"  Application exit code: {returncode}")
+
+            for process in abnormal_exits:
+                print(
+                    f"  {process['process']}: "
+                    f"exit code={process['exit_code']}"
+                )
+
+            return {
+                "result": "FAILURE",
+                "reason": "software_crash_detected",
+                "mission_status": execution_result["status"],
+            }
+
+        if observation.get("status") != "complete":
+            print("[Oracle] Software crash monitoring unavailable")
+
+            if execution_result["status"] == "COMPLETED":
+                return {
+                    "result": "FAILURE",
+                    "reason": "crash_monitor_unavailable",
+                    "mission_status": execution_result["status"],
+                }
+
+            return None
+
+        print("[Oracle] No software crash detected")
+        return None
+
+    def evaluate_general(self, execution_result, robot_names):
+        collision_result = self.evaluate_collision(
+            execution_result,
+            robot_names,
+        )
+
+        crash_result = self.evaluate_software_crash(
+            execution_result,
+        )
+
+        execution_result["behavior_results"][
+            "general_oracle_results"
+        ] = {
+            "collision": collision_result,
+            "software_crash": crash_result,
+        }
+
+        return crash_result or collision_result
