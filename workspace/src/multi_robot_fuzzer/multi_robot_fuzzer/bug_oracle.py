@@ -2,6 +2,16 @@ import math
 
 NAV2_POSITION_TOLERANCE = 0.25
 NAV2_YAW_TOLERANCE = 0.25
+HANG_RESPONSE_TIMEOUT = 10.0
+MAX_LINEAR_SPEED = 0.35
+MAX_ANGULAR_SPEED = 3.0
+MAX_TILT = 45.0
+
+WORLD_OPERATION_BOUNDS = {
+    "empty": (-5.0, 5.0, -5.0, 5.0),
+    "turtlebot3_world": (-4.0, 4.0, -4.0, 4.0),
+    "dqn_stage4": (-2.5, 2.5, -2.5, 2.5),
+}
 
 class BugOracle:
     """Evaluate mission semantics; never manage ROS threads or lifecycle."""
@@ -291,6 +301,7 @@ class BugOracle:
         mission_spec,
         execution_result,
         robot_names,
+        world,
     ):
         if application == "nav2":
             mission_result = self.evaluate_nav2(
@@ -306,6 +317,7 @@ class BugOracle:
         general_result = self.evaluate_general(
             execution_result,
             robot_names,
+            world,
         )
 
         if general_result is not None:
@@ -366,7 +378,7 @@ class BugOracle:
         print("[Oracle] No software crash detected")
         return None
 
-    def evaluate_general(self, execution_result, robot_names):
+    def evaluate_general(self, execution_result, robot_names, world):
         collision_result = self.evaluate_collision(
             execution_result,
             robot_names,
@@ -376,11 +388,154 @@ class BugOracle:
             execution_result,
         )
 
+        if (
+            crash_result is not None
+            and crash_result["reason"] == "software_crash_detected"
+        ):
+            hang_result = None
+        else:
+            hang_result = self.evaluate_hang(
+                execution_result,
+            )
+
+        safety_result = self.evaluate_safety(
+            execution_result,
+            world,
+        )
+
         execution_result["behavior_results"][
             "general_oracle_results"
         ] = {
             "collision": collision_result,
             "software_crash": crash_result,
+            "hang": hang_result,
+            "safety": safety_result,
         }
 
-        return crash_result or collision_result
+        return (
+            crash_result
+            or hang_result
+            or collision_result
+            or safety_result
+        )
+
+    @staticmethod
+    def evaluate_hang(execution_result):
+        behaviors = execution_result.get(
+            "behavior_results", {}
+        )
+
+        response = behaviors.get("application_response")
+        application = behaviors.get("application_status", {})
+
+        if response is None:
+            return None
+
+        if application.get("status") != "complete":
+            return None
+
+        if application.get("returncode") is not None:
+            return None
+
+        response_age = response["last_response_age"]
+
+        if (
+            response["execution_status"] == "TIMEOUT"
+            and response_age >= HANG_RESPONSE_TIMEOUT
+        ):
+            print(
+                f"[Oracle] Hang detected: "
+                f"no response for {response_age:.2f} s"
+            )
+
+            return {
+                "result": "FAILURE",
+                "reason": "hang_detected",
+                "mission_status": execution_result["status"],
+            }
+
+        print("[Oracle] No hang detected")
+        return None
+
+    @staticmethod
+    def evaluate_safety(execution_result, world):
+        observation = execution_result.get(
+            "behavior_results", {}
+        ).get("robot_state_monitor", {})
+
+        violations = []
+
+        bounds = WORLD_OPERATION_BOUNDS.get(world)
+
+        for name, state in observation.get("robots", {}).items():
+
+            if state["samples"] == 0:
+                continue
+
+            if state["max_linear_speed"] > MAX_LINEAR_SPEED:
+                violations.append({
+                    "robot": name,
+                    "type": "excessive_linear_speed",
+                    "value": state["max_linear_speed"],
+                })
+
+            if state["max_angular_speed"] > MAX_ANGULAR_SPEED:
+                violations.append({
+                    "robot": name,
+                    "type": "excessive_angular_speed",
+                    "value": state["max_angular_speed"],
+                })
+
+            if state["max_tilt"] > MAX_TILT:
+                violations.append({
+                    "robot": name,
+                    "type": "excessive_tilt",
+                    "value": state["max_tilt"],
+                })
+
+            if bounds is not None:
+                xmin, xmax, ymin, ymax = bounds
+
+                if (
+                    state["min_x"] < xmin
+                    or state["max_x"] > xmax
+                    or state["min_y"] < ymin
+                    or state["max_y"] > ymax
+                ):
+                    violations.append({
+                        "robot": name,
+                        "type": "operation_area_violation",
+                    })
+
+        observation["violations"] = violations
+        observation["area_checked"] = bounds is not None
+
+        if violations:
+            print("[Oracle] Safety violation detected")
+
+            for violation in violations:
+                print(
+                    f"  {violation['robot']}: "
+                    f"{violation['type']}"
+                )
+
+            return {
+                "result": "FAILURE",
+                "reason": "safety_violation_detected",
+                "mission_status": execution_result["status"],
+            }
+
+        if observation.get("status") != "complete":
+            print("[Oracle] Safety monitoring unavailable")
+
+            if execution_result["status"] == "COMPLETED":
+                return {
+                    "result": "FAILURE",
+                    "reason": "safety_monitor_unavailable",
+                    "mission_status": execution_result["status"],
+                }
+
+            return None
+
+        print("[Oracle] No safety violation detected")
+        return None

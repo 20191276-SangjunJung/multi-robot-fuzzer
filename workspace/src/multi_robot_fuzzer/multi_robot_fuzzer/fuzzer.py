@@ -841,6 +841,10 @@ def run_test(test_number, test_case, result_file, seed=42):
             "application_status"
         ] = execution_monitor.collect_application_status()
 
+        execution_result["behavior_results"][
+            "robot_state_monitor"
+        ] = execution_monitor.collect_robot_states()
+
         # Stop external application processes.
         for proc in reversed(application_processes):
             stop_process(proc)
@@ -935,6 +939,7 @@ def run_test(test_number, test_case, result_file, seed=42):
         mission_spec=mission_spec,
         execution_result=execution_result,
         robot_names=[robot["name"] for robot in robots],
+        world=scenario_spec["world"],
     )
 
     print(

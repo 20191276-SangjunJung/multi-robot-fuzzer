@@ -139,7 +139,9 @@ class Nav2Application:
 
         self.initial_pose_pub.publish(msg)
 
-    def navigate_to_pose(self, x, y, yaw=0.0):
+    def navigate_to_pose(
+        self, x, y, yaw=0.0, feedback_callback=None
+    ):
         goal = NavigateToPose.Goal()
 
         goal.pose.header.frame_id = 'map'
@@ -153,7 +155,10 @@ class Nav2Application:
         goal.pose.pose.orientation.z = math.sin(yaw / 2.0)
         goal.pose.pose.orientation.w = math.cos(yaw / 2.0)
 
-        return self.action_client.send_goal_async(goal)
+        return self.action_client.send_goal_async(
+            goal,
+            feedback_callback=feedback_callback,
+        )
 
     def get_result(self, goal_handle):
         return goal_handle.get_result_async()
@@ -187,6 +192,9 @@ class Nav2Interface:
         self.goal_future = None
         self.goal_handle = None
         self.action_status = None
+
+        self.last_response_time = None
+        self.feedback_count = 0
 
     def input_topic(self, robot_name):
         return f"/{robot_name}/cmd_vel_raw"
@@ -351,13 +359,24 @@ class Nav2Interface:
                         else None
                     ),
                     "action_status": self.action_status,
-                }
+                },
+                "application_response": {
+                    "execution_status": status,
+                    "feedback_count": self.feedback_count,
+                    "last_response_age": (
+                        time.monotonic()
+                        - self.last_response_time
+                    ),
+                },
             },
         }
 
     def execute(self, timeout=120.0):
         start_time = time.monotonic()
         deadline = start_time + timeout
+
+        self.last_response_time = start_time
+        self.feedback_count = 0
 
         params = self.spec["parameters"]
 
@@ -370,12 +389,16 @@ class Nav2Interface:
             params["goal_x"],
             params["goal_y"],
             params.get("goal_yaw", 0.0),
+            feedback_callback=self._feedback_callback,
         )
 
         self.goal_handle = self._wait_future(
             self.goal_future,
             deadline - time.monotonic(),
         )
+
+        if self.goal_handle is not None:
+            self.last_response_time = time.monotonic()
 
         if self.goal_handle is None:
             status = "TIMEOUT"
@@ -402,6 +425,7 @@ class Nav2Interface:
                 reason = "mission_timeout"
 
             else:
+                self.last_response_time = time.monotonic()
                 self.action_status = result.status
 
                 if self.app.is_succeeded(result.status):
@@ -506,3 +530,7 @@ class Nav2Interface:
             finally:
                 if self.node is not None:
                     self.node.destroy_node()
+
+    def _feedback_callback(self, feedback):
+        self.last_response_time = time.monotonic()
+        self.feedback_count += 1
