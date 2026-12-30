@@ -11,10 +11,13 @@ import threading
 import time
 import uuid
 from pathlib import Path
+import shlex
 
 import rclpy
 from rclpy.executors import MultiThreadedExecutor
 from std_msgs.msg import Float64
+from sensor_msgs.msg import LaserScan
+from rclpy.qos import qos_profile_sensor_data
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 
 from multi_robot_fuzzer.scenario_manager import ScenarioManager
@@ -247,7 +250,13 @@ def run_test(test_number, test_case, result_file, seed=42):
     scenario = ScenarioManager()
 
     execution_monitor = ExecutionMonitor(
-        [robot["name"] for robot in robots]
+        [robot["name"] for robot in robots],
+        record_trajectory=(
+            mission_spec["name"] in ("exploration", "search")
+        ),
+        record_scans=(
+            mission_spec["name"] == "exploration"
+        ),
     )
 
     feedback_dir = Path(
@@ -627,7 +636,9 @@ def run_test(test_number, test_case, result_file, seed=42):
                 application=Nav2Interface(),
                 mission_spec=mission_spec,
                 scenario_spec=scenario_spec,
-                timeout=120.0,
+                timeout=mission_spec.get(
+                    "observation_duration", 120.0
+                ),
             )
 
         else:
@@ -729,6 +740,31 @@ def run_test(test_number, test_case, result_file, seed=42):
             for injector in injectors:
                 ros_executor.add_node(injector)
 
+            # Collect original LiDAR data for the exploration oracle.
+            if execution_monitor.record_scans:
+                monitor_node = rclpy.create_node(
+                    f"oracle_scan_monitor_{test_number}",
+                    use_global_arguments=False,
+                )
+
+                start_nodes.append(monitor_node)
+
+                for robot in robots:
+                    name = robot["name"]
+
+                    monitor_node.create_subscription(
+                        LaserScan,
+                        f"/{name}/scan",
+                        lambda msg, robot_name=name:
+                            execution_monitor.record_scan(
+                                robot_name,
+                                msg,
+                            ),
+                        qos_profile_sensor_data,
+                    )
+
+                ros_executor.add_node(monitor_node)
+
             ros_thread = threading.Thread(
                 target=ros_executor.spin,
                 daemon=True,
@@ -787,32 +823,77 @@ def run_test(test_number, test_case, result_file, seed=42):
             for injector in injectors:
                 injector.end_mission()
 
+        def start_target():
+            target_log = Path("/workspace/logs/target.log")
+
+            log_offset = (
+                target_log.stat().st_size
+                if target_log.exists()
+                else 0
+            )
+
+            with target_log.open("a") as log:
+                process = subprocess.Popen(
+                    mission_spec["target_command"],
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+
+            application_processes.append(process)
+
+            execution_monitor.watch_target(
+                process,
+                str(target_log),
+                log_offset,
+            )
+
+            return process
+
         # Start execution monitor.
         execution_monitor.start()
 
         # Execute mission.
+        execution_callbacks = {
+            "on_prepared": prepare,
+            "on_started": signal_mission_start,
+            "on_finished": signal_mission_end,
+        }
+
+        if mission_spec["name"] == "target_defined":
+            execution_callbacks["start_target"] = start_target
+
         execution_result = mission_executor.execute(
-            on_prepared=prepare,
-            on_started=signal_mission_start,
-            on_finished=signal_mission_end,
+            **execution_callbacks,
         )
 
-        # Collect ground truth for Nav2.
-        if application == "nav2":
-            observation = {}
+        # Collect ground truth for all robots.
+        observation = {
+            "final_poses": {},
+            "errors": {},
+        }
+
+        for robot in robots:
+            robot_name = robot["name"]
 
             try:
-                observation["final_pose"] = (
-                    get_ground_truth_pose(robots[0]["name"])
+                observation["final_poses"][robot_name] = (
+                    get_ground_truth_pose(robot_name)
                 )
 
             except Exception as exc:
-                observation["final_pose"] = None
-                observation["error"] = repr(exc)
+                observation["final_poses"][robot_name] = None
+                observation["errors"][robot_name] = repr(exc)
 
-            execution_result["behavior_results"][
-                "ground_truth"
-            ] = observation
+        # Preserve compatibility with the existing single-robot oracle.
+        if len(robots) == 1:
+            observation["final_pose"] = observation[
+                "final_poses"
+            ][robots[0]["name"]]
+
+        execution_result["behavior_results"][
+            "ground_truth"
+        ] = observation
 
     except Exception as exc:
         execution_result = {
@@ -844,6 +925,10 @@ def run_test(test_number, test_case, result_file, seed=42):
         execution_result["behavior_results"][
             "robot_state_monitor"
         ] = execution_monitor.collect_robot_states()
+
+        execution_result["behavior_results"][
+            "mission_observations"
+        ] = execution_monitor.collect_mission_observations()
 
         # Stop external application processes.
         for proc in reversed(application_processes):
@@ -949,6 +1034,12 @@ def run_test(test_number, test_case, result_file, seed=42):
         f"Reason: {result['reason']})"
     )
 
+    # Keep oracle metrics instead of raw observation histories.
+    execution_result["behavior_results"].pop(
+        "mission_observations",
+        None,
+    )
+
     save_result(
         result_file,
         test_number,
@@ -1030,6 +1121,17 @@ def parse_args(args=None):
         "--application",
         choices=["internal", "nav2"],
         default="internal",
+    )
+
+    parser.add_argument(
+        "--target-command",
+        default=None,
+    )
+
+    parser.add_argument(
+        "--target-duration",
+        type=float,
+        default=120.0,
     )
 
     parser.add_argument(
@@ -1243,6 +1345,30 @@ def parse_args(args=None):
 def main(args=None):
     options = parse_args(args)  
 
+    target_command = None
+
+    if options.target_command is not None:
+        if options.application != "nav2":
+            raise ValueError(
+                "External target requires Nav2"
+            )
+
+        target_command = shlex.split(options.target_command)
+
+        if not target_command:
+            raise ValueError("Empty target command")
+
+        if (
+            not math.isfinite(options.target_duration)
+            or options.target_duration <= 0
+        ):
+            raise ValueError("Invalid target duration")
+
+        options.mission = "target_defined"
+
+    elif options.mission == "target_defined":
+        raise ValueError("--target-command is required")
+
     test_count = (
         options.count
         if options.count is not None
@@ -1292,6 +1418,7 @@ def main(args=None):
 
     success_count = 0
     failure_count = 0
+    inconclusive_count = 0
 
     generator = TestCaseGenerator()
 
@@ -1304,7 +1431,24 @@ def main(args=None):
             test_count + 1,
         ):
             try:
-                if options.mode == "fixed":
+                if target_command is not None:
+                    if options.mode == "fixed":
+                        random.seed(options.seed)
+
+                    test_case = generator.generate(
+                        mission_name="target_defined",
+                        world=options.world,
+                        application=options.application,
+                    )
+
+                    test_case["mission"]["target_command"] = (
+                        target_command
+                    )
+                    test_case["mission"]["observation_duration"] = (
+                        options.target_duration
+                    )
+
+                elif options.mode == "fixed":
                     random.seed(options.seed)
                     test_case = generator.generate(
                         mission_name=options.mission,
@@ -1493,6 +1637,8 @@ def main(args=None):
 
                 if result["result"] == "SUCCESS":
                     success_count += 1
+                elif result["result"] == "INCONCLUSIVE":
+                    inconclusive_count += 1
                 else:
                     failure_count += 1
 
@@ -1510,6 +1656,7 @@ def main(args=None):
         print(f"Total Tests : {test_count}")
         print(f"SUCCESS     : {success_count}")
         print(f"FAILURE     : {failure_count}")
+        print(f"INCONCLUSIVE: {inconclusive_count}")
         print(f"Results     : {options.result_file}")
         print("================================")
 

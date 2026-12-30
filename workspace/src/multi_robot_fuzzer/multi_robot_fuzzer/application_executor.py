@@ -1,4 +1,5 @@
 import time
+import subprocess
 
 
 class ApplicationExecutor:
@@ -28,6 +29,7 @@ class ApplicationExecutor:
         on_prepared=None,
         on_started=None,
         on_finished=None,
+        start_target=None,
     ):
         if self.state != "PENDING":
             raise RuntimeError(
@@ -54,9 +56,12 @@ class ApplicationExecutor:
 
             mission_start = time.monotonic()
 
-            result = self.application.execute(
-                timeout=self.timeout,
-            )
+            if start_target is None:
+                result = self.application.execute(
+                    timeout=self.timeout,
+                )
+            else:
+                result = self.execute_target(start_target)
 
             self.state = result["status"]
             self.termination_reason = result["reason"]
@@ -106,3 +111,38 @@ class ApplicationExecutor:
             ),
             "mission_duration": mission_duration,
         }
+
+    def execute_target(self, start_target):
+        process = start_target()
+
+        print("[Target] Execution started")
+
+        try:
+            returncode = process.wait(
+                timeout=self.timeout,
+            )
+
+            if returncode == 0:
+                status = "OBSERVED"
+                reason = "target_process_exited"
+            else:
+                status = "ERROR"
+                reason = "target_abnormal_exit"
+
+        except subprocess.TimeoutExpired:
+            returncode = None
+            status = "OBSERVED"
+            reason = "observation_window_completed"
+
+        print(f"[Target] {status}: {reason}")
+
+        return {
+            "status": status,
+            "reason": reason,
+            "behavior_results": {
+                "target_execution": {
+                    "returncode": returncode,
+                    "reported_mission_status": None,
+                },
+            },
+        }    

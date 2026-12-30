@@ -1,4 +1,5 @@
 import math
+from bisect import bisect_left
 
 NAV2_POSITION_TOLERANCE = 0.25
 NAV2_YAW_TOLERANCE = 0.25
@@ -99,6 +100,19 @@ class BugOracle:
 
     def evaluate(self, mission_spec, execution_result):
         """Final public result format consumed by fuzzer.py."""
+
+        if mission_spec["name"] == "target_defined":
+            status = execution_result.get("status", "ERROR")
+
+            return {
+                "result": "INCONCLUSIVE",
+                "reason": (
+                    execution_result.get("reason", "execution_error")
+                    if status == "ERROR"
+                    else "mission_outcome_not_verified"
+                ),
+                "mission_status": status,
+            }
         name = mission_spec['name']
         status = execution_result.get('status', 'ERROR')
         reason = execution_result.get('reason')
@@ -107,44 +121,48 @@ class BugOracle:
         def outcome(result, explanation):
             return {'result': result, 'reason': explanation, 'mission_status': status}
 
-        if status != 'COMPLETED':
-            return outcome('FAILURE', f"{status}: {reason or 'mission_not_completed'}")
-
         if name == 'navigation':
-            if self._all_succeeded(behaviors, 'move_to_goal'):
-                return outcome('SUCCESS', 'goal_reached')
-            return outcome('FAILURE', 'navigation_not_verified')
-
-        if name == 'leader_follower':
-            if self._all_succeeded(behaviors, 'move_to_goal') and reason == 'primary_behaviors_completed':
-                return outcome('SUCCESS', 'leader_goal_and_final_follow_condition_met')
-            return outcome('FAILURE', 'leader_follower_not_verified')
-
-        if name in ('formation_navigation', 'formation_obstacle_avoidance'):
-            if self._all_succeeded(behaviors, 'move_to_goal') and reason == 'primary_behaviors_completed':
-                return outcome('SUCCESS', 'goal_and_final_formation_condition_met')
-            return outcome('FAILURE', 'formation_not_verified')
-
-        if name == 'exploration':
-            if self._all_succeeded(behaviors, 'explore_area'):
-                return outcome('SUCCESS', 'waypoints_completed')
-            return outcome('FAILURE', 'exploration_not_verified')
+            return self.evaluate_navigation(
+                mission_spec,
+                execution_result,
+            )
 
         if name == 'search':
-            if reason == 'target_found' and self._all_succeeded(behaviors, 'search_target'):
-                return outcome('SUCCESS', 'target_found')
-            return outcome('FAILURE', 'target_not_verified')
+            return self.evaluate_search(
+                mission_spec,
+                execution_result,
+            )
 
-        if name == 'rendezvous':
-            robot_count = len({b['robot'] for b in mission_spec['behaviors']
-                               if b['type'] == 'move_to_goal'})
-            if self._all_succeeded(behaviors, 'move_to_goal', minimum=robot_count):
-                return outcome('SUCCESS', 'all_robots_reached_rendezvous')
-            return outcome('FAILURE', 'rendezvous_not_verified')
+        if name == 'exploration':
+            return self.evaluate_exploration(
+                mission_spec,
+                execution_result,
+            )
+
+        if status != 'COMPLETED':
+            return outcome(
+                'FAILURE',
+                f"{status}: {reason or 'mission_not_completed'}",
+            )
+
+        if name in (
+            'leader_follower',
+            'formation_navigation',
+            'formation_obstacle_avoidance',
+            'rendezvous',
+        ):
+            return self.evaluate_multi_robot(
+                mission_spec,
+                execution_result,
+            )
 
         return outcome('FAILURE', f'unknown_mission: {name}')
 
-    def evaluate_nav2(self, mission_spec, execution_result):
+    def evaluate_navigation(
+        self,
+        mission_spec,
+        execution_result,
+    ):
         status = execution_result.get('status', 'ERROR')
         reason = execution_result.get('reason')
 
@@ -155,10 +173,34 @@ class BugOracle:
                 'mission_status': status,
             }
 
-        if mission_spec['name'] != 'navigation':
-            return outcome('FAILURE', 'unsupported_nav2_mission')
+        parameters = mission_spec.get('parameters', {})
 
-        parameters = mission_spec['parameters']
+        if 'goal_x' not in parameters:
+            movement = next(
+                (
+                    b for b in mission_spec.get('behaviors', [])
+                    if b['type'] == 'move_to_goal'
+                ),
+                None,
+            )
+
+            if movement is None:
+                return outcome('FAILURE', 'navigation_goal_unavailable')
+
+            parameters = movement['parameters']
+
+        oracle = mission_spec.get('oracle', {})
+        goal_yaw = parameters.get('goal_yaw')
+
+        position_tolerance = oracle.get(
+            'position_tolerance',
+            0.25 if goal_yaw is not None else 0.1,
+        )
+
+        yaw_tolerance = oracle.get(
+            'yaw_tolerance',
+            0.25 if goal_yaw is not None else None,
+        )
 
         observation = execution_result.get(
             'behavior_results', {}
@@ -172,17 +214,7 @@ class BugOracle:
                 pose['y'] - parameters['goal_y'],
             )
 
-            yaw_diff = pose['yaw'] - parameters['goal_yaw']
-
-            yaw_error = abs(
-                math.atan2(
-                    math.sin(yaw_diff),
-                    math.cos(yaw_diff),
-                )
-            )
-
             observation['position_error'] = position_error
-            observation['yaw_error'] = yaw_error
 
             print(
                 f"[Oracle] Actual pose: "
@@ -196,10 +228,24 @@ class BugOracle:
                 f"{position_error:.3f} m"
             )
 
-            print(
-                f"[Oracle] Yaw error: "
-                f"{yaw_error:.3f} rad"
-            )
+            yaw_error = None
+
+            if goal_yaw is not None:
+                yaw_diff = pose['yaw'] - goal_yaw
+
+                yaw_error = abs(
+                    math.atan2(
+                        math.sin(yaw_diff),
+                        math.cos(yaw_diff),
+                    )
+                )
+
+                observation['yaw_error'] = yaw_error
+
+                print(
+                    f"[Oracle] Yaw error: "
+                    f"{yaw_error:.3f} rad"
+                )
 
         if status != 'COMPLETED':
             return outcome(
@@ -210,19 +256,601 @@ class BugOracle:
         if pose is None:
             return outcome('FAILURE', 'ground_truth_unavailable')
 
-        if position_error > NAV2_POSITION_TOLERANCE:
+        if position_error > position_tolerance:
             return outcome(
                 'FAILURE',
-                'nav2_position_tolerance_exceeded',
+                'position_tolerance_exceeded',
             )
 
-        if yaw_error > NAV2_YAW_TOLERANCE:
+        if (
+            yaw_tolerance is not None
+            and yaw_error is not None
+            and yaw_error > yaw_tolerance
+        ):
             return outcome(
                 'FAILURE',
-                'nav2_yaw_tolerance_exceeded',
+                'yaw_tolerance_exceeded',
             )
 
         return outcome('SUCCESS', 'navigation_verified')
+
+    def evaluate_multi_robot(
+        self,
+        mission_spec,
+        execution_result,
+    ):
+        name = mission_spec['name']
+        status = execution_result.get('status', 'ERROR')
+
+        def outcome(result, explanation):
+            return {
+                'result': result,
+                'reason': explanation,
+                'mission_status': status,
+            }
+
+        observation = execution_result.get(
+            'behavior_results', {}
+        ).get('ground_truth', {})
+
+        poses = observation.get('final_poses', {})
+        behaviors = mission_spec.get('behaviors', [])
+        config = mission_spec.get('oracle', {})
+
+        # Verify actual goal positions.
+        moves = [
+            b for b in behaviors
+            if b['type'] == 'move_to_goal'
+        ]
+
+        if not moves:
+            return outcome('FAILURE', 'mission_goal_unavailable')
+
+        goal_errors = {}
+        tolerance = config.get('position_tolerance', 0.1)
+
+        for move in moves:
+            robot = move['robot']
+            pose = poses.get(robot)
+            params = move['parameters']
+
+            if pose is None:
+                return outcome(
+                    'FAILURE',
+                    'ground_truth_unavailable',
+                )
+
+            goal_errors[robot] = math.hypot(
+                pose['x'] - params['goal_x'],
+                pose['y'] - params['goal_y'],
+            )
+
+        observation['goal_errors'] = goal_errors
+
+        if any(error > tolerance for error in goal_errors.values()):
+            return outcome('FAILURE', 'goal_tolerance_exceeded')
+
+        # Verify rendezvous.
+        if name == 'rendezvous':
+            return outcome(
+                'SUCCESS',
+                'all_robots_reached_rendezvous',
+            )
+
+        # Verify leader-follower distance.
+        if name == 'leader_follower':
+            followers = [
+                b for b in behaviors
+                if b['type'] == 'follow'
+            ]
+
+            if not followers:
+                return outcome('FAILURE', 'follow_condition_unavailable')
+
+            distances = {}
+
+            for behavior in followers:
+                params = behavior['parameters']
+
+                leader = poses.get(params['leader_name'])
+                follower = poses.get(params['follower_name'])
+
+                if leader is None or follower is None:
+                    return outcome(
+                        'FAILURE',
+                        'ground_truth_unavailable',
+                    )
+
+                distance = math.hypot(
+                    leader['x'] - follower['x'],
+                    leader['y'] - follower['y'],
+                )
+
+                distances[params['follower_name']] = distance
+                observation['follow_distances'] = distances
+
+                limit = (
+                    params['follow_distance']
+                    + config.get('follow_tolerance', 0.1)
+                )
+
+                if distance > limit:
+                    return outcome(
+                        'FAILURE',
+                        'follow_distance_exceeded',
+                    )
+
+            return outcome(
+                'SUCCESS',
+                'leader_goal_and_final_follow_condition_met',
+            )
+
+        # Verify final formation.
+        formations = [
+            b for b in behaviors
+            if b['type'] == 'maintain_formation'
+        ]
+
+        if not formations:
+            return outcome('FAILURE', 'formation_condition_unavailable')
+
+        formation_errors = {}
+
+        for behavior in formations:
+            params = behavior['parameters']
+            leader = poses.get(params['leader_name'])
+
+            if leader is None:
+                return outcome(
+                    'FAILURE',
+                    'ground_truth_unavailable',
+                )
+
+            spacing = params['spacing']
+            yaw = leader['yaw']
+
+            offsets = [
+                (-spacing, spacing),
+                (-spacing, -spacing),
+            ]
+
+            followers = params['follower_names']
+
+            if len(followers) != len(offsets):
+                return outcome(
+                    'FAILURE',
+                    'unsupported_formation',
+                )
+
+            for follower_name, (dx, dy) in zip(followers, offsets):
+                follower = poses.get(follower_name)
+
+                if follower is None:
+                    return outcome(
+                        'FAILURE',
+                        'ground_truth_unavailable',
+                    )
+
+                target_x = (
+                    leader['x']
+                    + dx * math.cos(yaw)
+                    - dy * math.sin(yaw)
+                )
+
+                target_y = (
+                    leader['y']
+                    + dx * math.sin(yaw)
+                    + dy * math.cos(yaw)
+                )
+
+                error = math.hypot(
+                    follower['x'] - target_x,
+                    follower['y'] - target_y,
+                )
+
+                formation_errors[follower_name] = error
+                observation['formation_errors'] = formation_errors
+
+                if error > config.get('formation_tolerance', 0.15):
+                    return outcome(
+                        'FAILURE',
+                        'formation_error',
+                    )
+
+        return outcome(
+            'SUCCESS',
+            'goal_and_final_formation_condition_met',
+        )
+
+        def outcome(result, explanation):
+            return {
+                'result': result,
+                'reason': explanation,
+                'mission_status': status,
+            }
+
+        # Obtain navigation goal from the mission specification.
+        parameters = mission_spec.get('parameters')
+
+        if parameters is None:
+            moves = [
+                behavior
+                for behavior in mission_spec.get('behaviors', [])
+                if behavior['type'] == 'move_to_goal'
+            ]
+
+            if len(moves) != 1:
+                return outcome(
+                    'FAILURE',
+                    'navigation_goal_unavailable',
+                )
+
+            parameters = {
+                **moves[0]['parameters'],
+                'robot': moves[0]['robot'],
+            }
+
+        goal_yaw = parameters.get('goal_yaw')
+
+        # Preserve existing tolerances until mission parameters
+        # are explicitly configured in the input generator.
+        oracle_config = mission_spec.get('oracle', {})
+
+        position_tolerance = oracle_config.get(
+            'position_tolerance',
+            0.1 if goal_yaw is None else NAV2_POSITION_TOLERANCE,
+        )
+
+        yaw_tolerance = oracle_config.get(
+            'yaw_tolerance',
+            NAV2_YAW_TOLERANCE if goal_yaw is not None else None,
+        )
+
+        observation = execution_result.get(
+            'behavior_results', {}
+        ).get('ground_truth', {})
+
+        pose = observation.get('final_poses', {}).get(
+            parameters['robot']
+        )
+
+        if pose is None:
+            if not observation.get('final_poses'):
+                pose = observation.get('final_pose')
+
+        if pose is not None:
+            position_error = math.hypot(
+                pose['x'] - parameters['goal_x'],
+                pose['y'] - parameters['goal_y'],
+            )
+
+            observation['position_error'] = position_error
+
+            print(
+                f"[Oracle] Actual pose: "
+                f"({pose['x']:.3f}, "
+                f"{pose['y']:.3f}, "
+                f"{pose['yaw']:.3f})"
+            )
+
+            print(
+                f"[Oracle] Position error: "
+                f"{position_error:.3f} m"
+            )
+
+            yaw_error = None
+
+            if goal_yaw is not None:
+                yaw_diff = pose['yaw'] - goal_yaw
+
+                yaw_error = abs(
+                    math.atan2(
+                        math.sin(yaw_diff),
+                        math.cos(yaw_diff),
+                    )
+                )
+
+                observation['yaw_error'] = yaw_error
+
+                print(
+                    f"[Oracle] Yaw error: "
+                    f"{yaw_error:.3f} rad"
+                )
+
+        if status != 'COMPLETED':
+            return outcome(
+                'FAILURE',
+                f"{status}: {reason or 'mission_not_completed'}",
+            )
+
+        if pose is None:
+            return outcome(
+                'FAILURE',
+                'ground_truth_unavailable',
+            )
+
+        if position_error > position_tolerance:
+            return outcome(
+                'FAILURE',
+                'position_tolerance_exceeded',
+            )
+
+        if (
+            yaw_error is not None
+            and yaw_tolerance is not None
+            and yaw_error > yaw_tolerance
+        ):
+            return outcome(
+                'FAILURE',
+                'yaw_tolerance_exceeded',
+            )
+
+        return outcome(
+            'SUCCESS',
+            'navigation_verified',
+        )
+
+    def evaluate_search(
+        self,
+        mission_spec,
+        execution_result,
+    ):
+        status = execution_result.get('status', 'ERROR')
+        reason = execution_result.get('reason')
+
+        def outcome(result, explanation):
+            return {
+                'result': result,
+                'reason': explanation,
+                'mission_status': status,
+            }
+
+        results = execution_result.get('behavior_results', {})
+
+        observations = results.get('mission_observations', {})
+        histories = observations.get('pose_history', {})
+
+        searches = [
+            b for b in mission_spec.get('behaviors', [])
+            if b['type'] == 'search_target'
+        ]
+
+        if not searches:
+            return outcome('FAILURE', 'search_condition_unavailable')
+
+        distances = {}
+        verified = []
+
+        for behavior in searches:
+            robot = behavior['robot']
+            params = behavior['parameters']
+            history = histories.get(robot, [])
+
+            if not history:
+                return outcome('FAILURE', 'trajectory_unavailable')
+
+            distance = min(
+                math.hypot(
+                    pose['x'] - params['target_x'],
+                    pose['y'] - params['target_y'],
+                )
+                for pose in history
+            )
+
+            distances[robot] = distance
+
+            verified.append(
+                distance <= params.get('detection_range', 0.5)
+            )
+
+        results.setdefault('ground_truth', {})[
+            'search_min_distances'
+        ] = distances
+
+        if status != 'COMPLETED':
+            return outcome(
+                'FAILURE',
+                f"{status}: {reason or 'mission_not_completed'}",
+            )
+
+        if not all(verified):
+            return outcome('FAILURE', 'target_not_verified')
+
+        return outcome('SUCCESS', 'target_found_verified')
+
+    def evaluate_exploration(
+        self,
+        mission_spec,
+        execution_result,
+    ):
+        status = execution_result.get('status', 'ERROR')
+        reason = execution_result.get('reason')
+
+        def outcome(result, explanation):
+            return {
+                'result': result,
+                'reason': explanation,
+                'mission_status': status,
+            }
+
+        results = execution_result.get('behavior_results', {})
+        observations = results.get('mission_observations', {})
+
+        histories = observations.get('pose_history', {})
+        scans = observations.get('scan_history', {})
+
+        explorations = [
+            b for b in mission_spec.get('behaviors', [])
+            if b['type'] == 'explore_area'
+        ]
+
+        if not explorations:
+            return outcome(
+                'FAILURE',
+                'exploration_condition_unavailable',
+            )
+
+        coverage_results = {}
+        verified = []
+
+        for behavior in explorations:
+            robot = behavior['robot']
+            params = behavior['parameters']
+
+            history = histories.get(robot, [])
+            measurements = scans.get(robot, [])
+
+            if not history or not measurements:
+                return outcome(
+                    'FAILURE',
+                    'exploration_observation_unavailable',
+                )
+
+            resolution = params.get('resolution', 0.25)
+            sensor_range = params.get('sensor_range', 2.0)
+            target_coverage = params.get('target_coverage', 0.75)
+
+            bounds = params.get('bounds')
+
+            if bounds is None:
+                waypoints = params.get('waypoints', [])
+
+                if not waypoints:
+                    return outcome(
+                        'FAILURE',
+                        'exploration_bounds_unavailable',
+                    )
+
+                xs = [p['x'] for p in waypoints]
+                ys = [p['y'] for p in waypoints]
+
+                bounds = (
+                    min(xs) - sensor_range,
+                    max(xs) + sensor_range,
+                    min(ys) - sensor_range,
+                    max(ys) + sensor_range,
+                )
+
+            xmin, xmax, ymin, ymax = bounds
+
+            nx = math.ceil((xmax - xmin) / resolution)
+            ny = math.ceil((ymax - ymin) / resolution)
+
+            if nx <= 0 or ny <= 0:
+                return outcome('FAILURE', 'invalid_exploration_bounds')
+
+            observed = set()
+
+            def mark_cell(x, y):
+                i = math.floor((x - xmin) / resolution)
+                j = math.floor((y - ymin) / resolution)
+
+                if 0 <= i < nx and 0 <= j < ny:
+                    observed.add((i, j))
+
+            history = sorted(history, key=lambda p: p['time'])
+            timestamps = [pose['time'] for pose in history]
+
+            matched_scans = 0
+
+            for scan in measurements:
+                index = bisect_left(timestamps, scan['time'])
+
+                candidates = [
+                    history[i]
+                    for i in (index - 1, index)
+                    if 0 <= i < len(history)
+                ]
+
+                if not candidates:
+                    continue
+
+                pose = min(
+                    candidates,
+                    key=lambda p: abs(p['time'] - scan['time']),
+                )
+
+                if abs(pose['time'] - scan['time']) > 0.1:
+                    continue
+
+                matched_scans += 1
+
+                x = pose['x']
+                y = pose['y']
+                yaw = pose['yaw']
+
+                mark_cell(x, y)
+
+                for k, value in enumerate(scan['ranges']):
+                    if value is None:
+                        continue
+
+                    theta = (
+                        yaw
+                        + scan['angle_min']
+                        + k * scan['angle_increment']
+                    )
+
+                    reach = min(value, sensor_range)
+
+                    distance = 0.0
+
+                    while distance < reach:
+                        mark_cell(
+                            x + distance * math.cos(theta),
+                            y + distance * math.sin(theta),
+                        )
+
+                        distance += resolution / 2
+
+                    if value <= min(
+                        scan['range_max'],
+                        sensor_range,
+                    ):
+                        mark_cell(
+                            x + reach * math.cos(theta),
+                            y + reach * math.sin(theta),
+                        )
+
+            if matched_scans == 0:
+                return outcome(
+                    'FAILURE',
+                    'exploration_observation_unavailable',
+                )
+
+            coverage = len(observed) / (nx * ny)
+
+            coverage_results[robot] = {
+                'coverage': coverage,
+                'target_coverage': target_coverage,
+                'matched_scans': matched_scans,
+                'total_scans': len(measurements),
+            }
+
+            verified.append(coverage >= target_coverage)
+
+            print(
+                f"[Oracle] Coverage: {coverage:.3f} "
+                f"/ {target_coverage:.3f}"
+            )
+
+        results.setdefault('ground_truth', {})[
+            'exploration_coverage'
+        ] = coverage_results
+
+        if status != 'COMPLETED':
+            return outcome(
+                'FAILURE',
+                f"{status}: {reason or 'mission_not_completed'}",
+            )
+
+        if not all(verified):
+            return outcome(
+                'FAILURE',
+                'exploration_coverage_not_verified',
+            )
+
+        return outcome('SUCCESS', 'exploration_verified')
 
     @staticmethod
     def evaluate_collision(execution_result, robot_names):
@@ -303,16 +931,10 @@ class BugOracle:
         robot_names,
         world,
     ):
-        if application == "nav2":
-            mission_result = self.evaluate_nav2(
-                mission_spec,
-                execution_result,
-            )
-        else:
-            mission_result = self.evaluate(
-                mission_spec,
-                execution_result,
-            )
+        mission_result = self.evaluate(
+            mission_spec,
+            execution_result,
+        )
 
         general_result = self.evaluate_general(
             execution_result,
@@ -344,6 +966,21 @@ class BugOracle:
             for process in observation.get("process_exits", [])
             if process["exit_code"] != 0
         ]
+
+        target = observation.get("target", {})
+        target_returncode = target.get("returncode")
+
+        if target_returncode is not None and target_returncode < 0:
+            abnormal_exits.append({
+                "process": "target",
+                "exit_code": target_returncode,
+            })
+
+        abnormal_exits.extend(
+            process
+            for process in target.get("process_exits", [])
+            if process["exit_code"] < 0
+        )
 
         if returncode not in (None, 0) or abnormal_exits:
             print("[Oracle] Software crash detected")
@@ -429,6 +1066,12 @@ class BugOracle:
         application = behaviors.get("application_status", {})
 
         if response is None:
+            if "target_execution" in behaviors:
+                print("[Oracle] Hang not evaluated")
+                behaviors["target_execution"]["hang_status"] = (
+                    "not_evaluated"
+                )
+
             return None
 
         if application.get("status") != "complete":

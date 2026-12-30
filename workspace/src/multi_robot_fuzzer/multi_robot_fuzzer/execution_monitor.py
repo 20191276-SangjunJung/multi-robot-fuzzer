@@ -8,9 +8,27 @@ import math
 class ExecutionMonitor:
     """Collect runtime observations for bug detection."""
 
-    def __init__(self, robot_names):
+    def __init__(
+        self,
+        robot_names,
+        record_trajectory=False,
+        record_scans=False,
+    ):
         self.robot_names = set(robot_names)
         self.contacts = set()
+
+        self.record_trajectory = (
+            record_trajectory or record_scans
+        )
+        self.record_scans = record_scans
+
+        self.pose_history = {
+            name: [] for name in self.robot_names
+        }
+
+        self.scan_history = {
+            name: [] for name in self.robot_names
+        }
 
         self.process = None
         self.thread = None
@@ -23,6 +41,10 @@ class ExecutionMonitor:
         self.application_process = None
         self.application_log = None
         self.application_log_offset = None
+
+        self.target_process = None
+        self.target_log = None
+        self.target_log_offset = None
         self.pose_process = None
         self.pose_thread = None
         self.pose_status = "not_started"
@@ -191,22 +213,28 @@ class ExecutionMonitor:
         self.application_process = process
         self.application_log = log_file
 
-    def collect_application_status(self):
-        if self.application_process is None:
+    def watch_target(self, process, log_file, log_offset):
+        self.target_process = process
+        self.target_log = log_file
+        self.target_log_offset = log_offset
+
+    @staticmethod
+    def _collect_process_status(process, log_file, log_offset):
+        if process is None:
             return {"status": "not_applicable"}
 
-        if self.application_log_offset is None:
+        if log_offset is None:
             return {"status": "not_started"}
 
         observation = {
             "status": "complete",
-            "returncode": self.application_process.poll(),
+            "returncode": process.poll(),
             "process_exits": [],
         }
 
         try:
-            with open(self.application_log, "rb") as log:
-                log.seek(self.application_log_offset)
+            with open(log_file, "rb") as log:
+                log.seek(log_offset)
 
                 for line in log:
                     message = line.decode(errors="replace")
@@ -227,6 +255,21 @@ class ExecutionMonitor:
         except OSError as exc:
             observation["status"] = "unavailable"
             observation["error"] = repr(exc)
+
+        return observation
+
+    def collect_application_status(self):
+        observation = self._collect_process_status(
+            self.application_process,
+            self.application_log,
+            self.application_log_offset,
+        )
+
+        observation["target"] = self._collect_process_status(
+            self.target_process,
+            self.target_log,
+            self.target_log_offset,
+        )
 
         return observation
 
@@ -330,6 +373,20 @@ class ExecutionMonitor:
             if not self.active:
                 return
 
+            if self.record_trajectory:
+                history = self.pose_history[name]
+
+                if (
+                    not history
+                    or timestamp - history[-1]["time"] >= 0.05
+                ):
+                    history.append({
+                        "time": timestamp,
+                        "x": x,
+                        "y": y,
+                        "yaw": yaw,
+                    })
+
             state = self.robot_states[name]
 
             state["samples"] += 1
@@ -388,9 +445,52 @@ class ExecutionMonitor:
                 timestamp, x, y, yaw
             )
 
+    def record_scan(self, robot_name, msg):
+        if not self.record_scans:
+            return
+
+        timestamp = (
+            msg.header.stamp.sec
+            + msg.header.stamp.nanosec / 1e9
+        )
+
+        step = max(1, len(msg.ranges) // 180)
+
+        ranges = []
+
+        for value in msg.ranges[::step]:
+            if math.isnan(value) or value < msg.range_min:
+                ranges.append(None)
+            elif math.isinf(value):
+                ranges.append(msg.range_max + 1.0)
+            else:
+                ranges.append(float(value))
+
+        with self.lock:
+            if not self.active:
+                return
+
+            self.scan_history[robot_name].append({
+                "time": timestamp,
+                "angle_min": float(msg.angle_min),
+                "angle_increment": float(
+                    msg.angle_increment * step
+                ),
+                "range_min": float(msg.range_min),
+                "range_max": float(msg.range_max),
+                "ranges": ranges,
+            })
+
     def collect_robot_states(self):
         with self.lock:
             return {
                 "status": self.pose_status,
                 "robots": self.robot_states,
+            }
+
+    def collect_mission_observations(self):
+        with self.lock:
+            return {
+                "pose_history": self.pose_history,
+                "scan_history": self.scan_history,
             }

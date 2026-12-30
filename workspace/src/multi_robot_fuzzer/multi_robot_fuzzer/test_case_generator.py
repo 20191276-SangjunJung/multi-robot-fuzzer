@@ -54,6 +54,7 @@ APPLICATION_MISSIONS = {
     "internal": MISSION_NAMES,
     "nav2": [
         "navigation",
+        "target_defined",
     ],
 }
 
@@ -761,6 +762,12 @@ class TestCaseGenerator:
                 robots, parameters = (
                     self.generate_nav2_navigation(world)
                 )
+            elif mission_name == "target_defined":
+                robots, _ = self.generate_nav2_navigation(world)
+
+                parameters = {
+                    "robot": robots[0]["name"],
+                }
             else:
                 raise ValueError(
                     f"Unsupported Nav2 mission: {mission_name}"
@@ -780,6 +787,10 @@ class TestCaseGenerator:
             "mission": {
                 "name": mission_name,
                 "parameters": parameters,
+                "oracle": {
+                    "position_tolerance": 0.25,
+                    "yaw_tolerance": 0.25,
+                },
             },
             "faults": [],
         }
@@ -799,7 +810,10 @@ class TestCaseGenerator:
         supported_worlds = APPLICATION_WORLDS[application]
 
         if mission_name is None:
-            mission_name = random.choice(supported_missions)
+            mission_name = random.choice([
+                name for name in supported_missions
+                if name != "target_defined"
+            ])
 
         if mission_name not in supported_missions:
             raise ValueError(
@@ -849,15 +863,23 @@ class TestCaseGenerator:
         elif mission_name == "rendezvous":
             robots, behaviors = self.generate_rendezvous(world)
 
+        mission = {
+            "name": mission_name,
+            "behaviors": behaviors,
+        }
+
+        if mission_name == "navigation":
+            mission["oracle"] = {
+                "position_tolerance": 0.1,
+                "yaw_tolerance": None,
+            }
+
         return {
             "application": application,
             "scenario": {
                 "world": world,
                 "robots": robots,
             },
-            "mission": {
-                "name": mission_name,
-                "behaviors": behaviors,
-            },
+            "mission": mission,
             "faults": [],
         }

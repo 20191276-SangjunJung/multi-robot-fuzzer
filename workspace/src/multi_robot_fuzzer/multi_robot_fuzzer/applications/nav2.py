@@ -177,7 +177,7 @@ class Nav2Application:
 class Nav2Interface:
     """Manage Nav2-specific mission execution."""
 
-    SUPPORTED_MISSIONS = ("navigation",)
+    SUPPORTED_MISSIONS = ("navigation", "target_defined")
 
     def __init__(self, startup_timeout=120.0):
         self.startup_timeout = startup_timeout
@@ -213,10 +213,11 @@ class Nav2Interface:
                 "Nav2 currently supports one robot only"
             )
 
-        params = mission_spec["parameters"]
+        if mission_spec["name"] == "navigation":
+            params = mission_spec["parameters"]
 
-        if params["robot"] != robots[0]["name"]:
-            raise ValueError("Robot name mismatch")
+            if params["robot"] != robots[0]["name"]:
+                raise ValueError("Robot name mismatch")
 
         self.spec = mission_spec
         self.robot = robots[0]
